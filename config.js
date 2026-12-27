@@ -7,6 +7,6 @@
 // 아래 두 placeholder를 실제 값으로 바꾼 뒤 커밋하세요. 비밀 키(RELAY_SHARED_KEY 등)는
 // 이 파일을 포함해 프론트엔드 어디에도 넣지 않습니다.
 window.AI_OFFICE_CONFIG = {
-  GOOGLE_CLIENT_ID: "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com",
-  RELAY_URL: "https://YOUR-RELAY-SERVICE.onrender.com",
+  GOOGLE_CLIENT_ID: "608715563376-5h278qcsg5pcrdskno8q9qkei7g4oftr.apps.googleusercontent.com",
+  RELAY_URL: "https://ai-office-relay-fsej.onrender.com",
 };
