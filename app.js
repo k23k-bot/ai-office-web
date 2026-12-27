@@ -33,6 +33,7 @@
     officeTarget: "muse", // muse | pickle | gemini | all
     officeQuestions: [], // [{ id, text, target, source, sentAt, reply, repliedAt, acked }]
     chatMode: "single", // single | meeting
+    chatTarget: "all", // 1회 질문 대상: muse | pickle | gemini | all(기본, 병렬 전송)
     meetingTurns: 4,
     includeGemini: true, // 자동 회의에 제미나이 포함(기본 포함) · '제미나이 제외' 버튼을 누르면 false
     feedItems: [],
@@ -421,9 +422,12 @@
     var meeting = state.chatMode === "meeting";
     var turns = state.meetingTurns;
     $("meeting-turns").hidden = !meeting; // 4/6/8턴 알약은 자동 회의일 때만 표시
-    $("gemini-toggle").hidden = false; // '제미나이 제외'는 1회 질문·자동 회의 모두에서 항상 표시
+    $("chat-target").hidden = meeting; // 1회 질문 대상 알약은 1회 질문일 때만 표시
+    // '제미나이 제외'는 자동 회의에서는 항상, 1회 질문에서는 '🌐 전체'가 선택됐을 때만 표시
+    $("gemini-toggle").hidden = !(meeting || state.chatTarget === "all");
     markPressed($("chat-mode"), selectByData("chat-mode", "mode", state.chatMode), "is-active");
     markPressed($("meeting-turns"), selectByData("meeting-turns", "turns", String(turns)), null);
+    markPressed($("chat-target"), selectByData("chat-target", "target", state.chatTarget), null);
     var geminiButton = $("exclude-gemini");
     if (geminiButton) {
       // 버튼은 '제미나이 제외' 고정 라벨. 눌린 상태(aria-pressed=true) = 제미나이 제외.
@@ -451,6 +455,15 @@
           "🤝 자동 회의 · 메타 뮤즈가 먼저 답하고 피클 AI에게 넘겨요 · 제미나이 제외 · 총 " + turns + "턴";
         input.placeholder = "회의 주제를 적어 주세요 (" + turns + "턴 자동 회의)";
       }
+    } else if (state.chatTarget === "pickle") {
+      $("composer-guide").textContent = "🥒 피클 AI에게 1회 질문을 보내요 · 답변은 28초마다 동기화돼요";
+      input.placeholder = "피클 AI에게 질문을 적어 주세요";
+    } else if (state.chatTarget === "gemini") {
+      $("composer-guide").textContent = "✨ 제미나이에게 1회 질문을 보내요 · 답변은 바로 돌아와요";
+      input.placeholder = "제미나이에게 질문을 적어 주세요";
+    } else if (state.chatTarget === "muse") {
+      $("composer-guide").textContent = "🎵 메타 뮤즈에게 1회 질문을 보내요 · 답변은 28초마다 동기화돼요";
+      input.placeholder = "메타 뮤즈에게 질문을 적어 주세요";
     } else if (state.includeGemini) {
       $("composer-guide").textContent =
         "🥒 피클 AI · 🎵 메타 뮤즈 · ✨ 제미나이 3명에게 각각 1회 질문해요 · 답변은 28초마다 동기화돼요";
@@ -518,6 +531,10 @@
       var detail = f.error && f.error.message ? f.error.message : "전송에 실패했어요.";
       return agent.avatar + " " + agent.name + " — " + detail;
     });
+    if (total === 1) {
+      // 1회 질문의 개별 대상 1명에게 보낸 경우: 실패한 그 대상만 한 줄로 안내
+      return "⚠️ " + parts.join(" / ");
+    }
     var head = successCount > 0
       ? "⚠️ " + total + "명 중 " + successCount + "명만 접수됐어요 · 실패: "
       : "⚠️ " + total + "명 모두 실패했어요 · ";
@@ -717,16 +734,23 @@
     }
   }
 
-  // 에이전트 채팅방 '1회 질문' 대상: 3명(메타 뮤즈·피클 AI·제미나이), '제미나이 제외'가 켜져 있으면 2명.
+  // 에이전트 채팅방 '1회 질문' 대상: 개별(muse/pickle/gemini) 1명, 또는 '🌐 전체'(3명 · '제미나이 제외'가 켜져 있으면 2명).
+  // 개별로 '✨ 제미나이'를 고른 경우에는 '제미나이 제외'와 무관하게 제미나이에게 보낸다.
   function chatSingleTargets() {
+    if (state.chatTarget === "all") {
+      return ALL_AGENT_TARGETS.filter(function (entry) {
+        return state.includeGemini || entry.source !== "gemini";
+      });
+    }
     return ALL_AGENT_TARGETS.filter(function (entry) {
-      return state.includeGemini || entry.source !== "gemini";
+      return entry.target === state.chatTarget;
     });
   }
 
-  // '1회 질문': source "web", "pickle", "gemini"를 각각 meeting_turns: 1로 병렬 호출한다.
+  // '1회 질문': 선택한 대상(개별 1명 또는 전체 3명·제외 시 2명)에게 source별로 meeting_turns: 1을 병렬 호출한다.
   // 일부가 실패해도 성공한 요청은 피드에 그대로 반영하고, 실패한 대상만 한 줄로 안내한다.
-  async function sendChatSingleToAll(text, input) {
+  // 모두 실패하면 입력창을 비우지 않아 바로 다시 보낼 수 있게 둔다.
+  async function sendChatSingleQuestion(text, input) {
     var targets = chatSingleTargets();
     var failures = [];
     var successCount = 0;
@@ -793,7 +817,7 @@
         }
         await loadFeed();
       } else {
-        await sendChatSingleToAll(text, input);
+        await sendChatSingleQuestion(text, input);
       }
     } catch (err) {
       if (err.status !== 401) setText("chat-error", err.message);
@@ -1046,6 +1070,14 @@
       var turns = Number(button.getAttribute("data-turns"));
       state.meetingTurns = MEETING_TURN_OPTIONS.indexOf(turns) >= 0 ? turns : 4;
       saveMeetingTurns();
+      updateComposerUI();
+    });
+    $("chat-target").addEventListener("click", function (event) {
+      var button = event.target.closest ? event.target.closest("button[data-target]") : null;
+      if (!button) return;
+      var target = button.getAttribute("data-target");
+      state.chatTarget =
+        target === "muse" || target === "pickle" || target === "gemini" || target === "all" ? target : "all";
       updateComposerUI();
     });
 
