@@ -20,6 +20,7 @@
 
   var OFFICE_POLL_MS = 25000; // 비서실 지시: 25초 폴링
   var CHAT_POLL_MS = 28000; // 에이전트 채팅방: 28초마다 피드 동기화
+  var PROMPT_MAX_CHARS = 1000; // 프롬프트 편집 최대 글자 수 (서버와 동일)
   var MEETING_TURN_OPTIONS = [4, 6, 8];
   // 3명 동시 질문(비서실 지시 '🌐 전체', 에이전트 채팅방 '1회 질문'): 1회 전송으로 세 대상에게 동시에 보내는 소스 목록(표시 순서 고정)
   var ALL_AGENT_TARGETS = [
@@ -33,6 +34,8 @@
     session: null,
     tab: "office",
     officeTarget: "muse", // muse | pickle | gemini | all
+    promptSettings: null, // { prompt, default_prompt, is_custom, updated_at }
+    promptBusy: false, // 불러오기/저장/복원 요청 진행 중
     officeQuestions: [], // [{ id, text, target, source, sentAt, reply, repliedAt, acked }]
     chatMode: "single", // single | meeting
     chatTarget: "all", // 1회 질문 대상: muse | pickle | gemini | all(기본, 병렬 전송)
@@ -293,6 +296,8 @@
   function handleUnauthorized() {
     clearSession();
     state.session = null;
+    state.promptSettings = null;
+    state.promptBusy = false;
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
@@ -316,9 +321,12 @@
     updateOfficePlaceholder();
     renderOfficeList();
     renderChat();
+    updatePromptCount();
+    updatePromptButtons();
     startTimers();
     loadFeed();
     syncOfficeReplies();
+    if (state.tab === "prompt") loadPromptSettings();
   }
 
   function showSetupNotice() {
@@ -398,6 +406,8 @@
   function logout(message) {
     clearSession();
     state.session = null;
+    state.promptSettings = null;
+    state.promptBusy = false;
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
@@ -412,7 +422,7 @@
   /* ------------------------------------------------------------ 탭/컨트롤 */
 
   function switchTab(tab) {
-    state.tab = tab === "chat" ? "chat" : "office";
+    state.tab = tab === "chat" || tab === "prompt" ? tab : "office";
     var tabs = document.querySelectorAll(".tab");
     for (var i = 0; i < tabs.length; i += 1) {
       var active = tabs[i].getAttribute("data-tab") === state.tab;
@@ -421,9 +431,13 @@
     }
     $("panel-office").hidden = state.tab !== "office";
     $("panel-chat").hidden = state.tab !== "chat";
+    $("panel-prompt").hidden = state.tab !== "prompt";
     if (state.tab === "chat") {
       renderChat();
       loadFeed();
+    } else if (state.tab === "prompt") {
+      // 프롬프트 탭을 열 때마다 최신 값으로 다시 불러온다
+      loadPromptSettings();
     } else {
       syncOfficeReplies();
     }
@@ -1041,6 +1055,131 @@
     renderChat();
   }
 
+  /* ------------------------------------------------------------ 탭 3: 프롬프트 */
+
+  function formatDateTime(iso) {
+    if (!iso) return "";
+    var date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    try {
+      return date.toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
+    } catch (err) {
+      return "";
+    }
+  }
+
+  function updatePromptCount() {
+    var input = $("prompt-input");
+    var count = $("prompt-count");
+    if (!input || !count) return;
+    var length = input.value.length;
+    count.textContent = length + " / " + PROMPT_MAX_CHARS;
+    count.classList.toggle("is-limit", length >= PROMPT_MAX_CHARS);
+  }
+
+  function setPromptFeedback(message, kind) {
+    var node = $("prompt-feedback");
+    if (!node) return;
+    node.textContent = message || "";
+    node.className = "prompt-feedback" + (kind ? " is-" + kind : "");
+  }
+
+  function updatePromptButtons() {
+    var settings = state.promptSettings;
+    var loaded = Boolean(settings);
+    var save = $("prompt-save");
+    var reset = $("prompt-reset");
+    var input = $("prompt-input");
+    if (save) save.disabled = state.promptBusy || !loaded;
+    if (reset) {
+      var defaultText = settings && typeof settings.default_prompt === "string" ? settings.default_prompt : "";
+      var differsFromDefault = Boolean(input) && input.value.trim() !== defaultText.trim();
+      reset.disabled = state.promptBusy || !loaded || (!settings.is_custom && !differsFromDefault);
+    }
+  }
+
+  // 서버 응답({ prompt, default_prompt, is_custom, updated_at })을 배지·입력창에 반영한다.
+  function applyPromptSettings(settings, fillInput) {
+    state.promptSettings = settings && typeof settings.prompt === "string" ? settings : null;
+    var current = state.promptSettings;
+    var custom = Boolean(current && current.is_custom);
+    var badge = $("prompt-badge");
+    if (badge) {
+      badge.textContent = custom ? "사용자 수정됨" : "기본값 사용 중";
+      badge.classList.toggle("prompt-badge--custom", custom);
+    }
+    var updated = $("prompt-updated");
+    if (updated) updated.textContent = custom && current.updated_at ? "마지막 수정 " + formatDateTime(current.updated_at) : "";
+    if (fillInput) {
+      $("prompt-input").value = current ? current.prompt : "";
+      updatePromptCount();
+    }
+    updatePromptButtons();
+  }
+
+  async function loadPromptSettings() {
+    if (!state.session || state.promptBusy) return;
+    var badge = $("prompt-badge");
+    if (badge) {
+      badge.textContent = "불러오는 중…";
+      badge.classList.remove("prompt-badge--custom");
+    }
+    try {
+      var data = await api("/api/settings/prompt");
+      setPromptFeedback("", "");
+      applyPromptSettings(data, true);
+    } catch (err) {
+      if (err.status === 401) return; // api()가 로그인 화면으로 전환
+      if (badge) badge.textContent = "불러오기 실패";
+      setPromptFeedback("⚠️ " + (err.message || "프롬프트를 불러오지 못했어요."), "error");
+      updatePromptButtons();
+    }
+  }
+
+  async function savePromptSettings() {
+    if (state.promptBusy) return;
+    var input = $("prompt-input");
+    var text = input.value.trim();
+    if (text.length > PROMPT_MAX_CHARS) {
+      setPromptFeedback("⚠️ 프롬프트는 " + PROMPT_MAX_CHARS + "자 이하로 적어 주세요. (현재 " + text.length + "자)", "error");
+      return;
+    }
+    state.promptBusy = true;
+    updatePromptButtons();
+    setPromptFeedback("저장 중…", "");
+    try {
+      var data = await api("/api/settings/prompt", { method: "POST", body: { prompt: text } });
+      applyPromptSettings(data, true);
+      if (data && data.is_custom) {
+        setPromptFeedback("✓ 저장했어요. 제미나이·자동 회의(피클·뮤즈)에 바로 반영돼요.", "success");
+      } else {
+        setPromptFeedback("✓ 기본값으로 되돌렸어요. 제미나이·자동 회의(피클·뮤즈)에 바로 반영돼요.", "success");
+      }
+    } catch (err) {
+      if (err.status !== 401) setPromptFeedback("⚠️ " + (err.message || "저장하지 못했어요."), "error");
+    } finally {
+      state.promptBusy = false;
+      updatePromptButtons();
+    }
+  }
+
+  async function resetPromptSettings() {
+    if (state.promptBusy) return;
+    state.promptBusy = true;
+    updatePromptButtons();
+    setPromptFeedback("되돌리는 중…", "");
+    try {
+      var data = await api("/api/settings/prompt", { method: "POST", body: { reset: true } });
+      applyPromptSettings(data, true);
+      setPromptFeedback("✓ 기본값으로 되돌렸어요. 제미나이·자동 회의(피클·뮤즈)에 바로 반영돼요.", "success");
+    } catch (err) {
+      if (err.status !== 401) setPromptFeedback("⚠️ " + (err.message || "기본값으로 되돌리지 못했어요."), "error");
+    } finally {
+      state.promptBusy = false;
+      updatePromptButtons();
+    }
+  }
+
   /* ------------------------------------------------------------ 폴링 */
 
   function stopTimers() {
@@ -1132,10 +1271,18 @@
 
     $("clear-toggle").addEventListener("click", toggleClear);
 
+    $("prompt-input").addEventListener("input", function () {
+      updatePromptCount();
+      updatePromptButtons();
+      setPromptFeedback("", "");
+    });
+    $("prompt-save").addEventListener("click", savePromptSettings);
+    $("prompt-reset").addEventListener("click", resetPromptSettings);
+
     document.addEventListener("visibilitychange", function () {
       if (document.hidden || !state.session) return;
       if (state.tab === "chat") loadFeed();
-      else syncOfficeReplies();
+      else if (state.tab === "office") syncOfficeReplies();
     });
   }
 
@@ -1146,6 +1293,8 @@
     updateComposerUI();
     updateOfficePlaceholder();
     updateClearButton();
+    updatePromptCount();
+    updatePromptButtons();
     renderOfficeList();
     renderChat();
 

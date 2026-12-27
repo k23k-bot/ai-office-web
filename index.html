@@ -41,6 +41,7 @@
       <nav class="tabs" role="tablist" aria-label="AI 비서실 탭">
         <button class="tab is-active" id="tab-office" role="tab" aria-selected="true" aria-controls="panel-office" data-tab="office" type="button">📋 비서실 지시</button>
         <button class="tab" id="tab-chat" role="tab" aria-selected="false" aria-controls="panel-chat" data-tab="chat" type="button">💬 에이전트 채팅방</button>
+        <button class="tab" id="tab-prompt" role="tab" aria-selected="false" aria-controls="panel-prompt" data-tab="prompt" type="button">⚙️ 프롬프트</button>
       </nav>
 
       <main class="panels">
@@ -111,6 +112,28 @@
             </div>
             <p id="chat-error" class="error-text" role="alert"></p>
           </form>
+        </section>
+
+        <!-- 탭 3: 프롬프트 -->
+        <section id="panel-prompt" class="panel" role="tabpanel" aria-labelledby="tab-prompt" hidden>
+          <div class="card prompt-card">
+            <div class="prompt-head">
+              <h2 class="card-title">기본 프롬프트 <span class="card-hint">3명 공통 답변 규칙</span></h2>
+              <span id="prompt-badge" class="prompt-badge" role="status">불러오는 중…</span>
+            </div>
+            <p class="prompt-note">저장 즉시 제미나이·자동 회의(피클·뮤즈)에 반영됩니다. 서버 재배포/재시작 시엔 기본값으로 돌아가요.</p>
+            <label class="field-label" for="prompt-input">답변 규칙</label>
+            <textarea id="prompt-input" class="text-input prompt-input" rows="10" maxlength="1000" spellcheck="false" placeholder="제미나이·피클 AI·메타 뮤즈에게 공통으로 적용할 답변 규칙을 적어 주세요"></textarea>
+            <div class="prompt-meta">
+              <span id="prompt-updated" class="prompt-updated"></span>
+              <span id="prompt-count" class="prompt-count">0 / 1000</span>
+            </div>
+            <div class="prompt-actions">
+              <button id="prompt-reset" class="ghost-button" type="button">기본값으로 되돌리기</button>
+              <button id="prompt-save" class="primary-button" type="button">저장</button>
+            </div>
+            <p id="prompt-feedback" class="prompt-feedback" role="status"></p>
+          </div>
         </section>
       </main>
     </section>
