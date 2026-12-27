@@ -19,8 +19,8 @@
   var OFFICE_POLL_MS = 25000; // 비서실 지시: 25초 폴링
   var CHAT_POLL_MS = 28000; // 에이전트 채팅방: 28초마다 피드 동기화
   var MEETING_TURN_OPTIONS = [4, 6, 8];
-  // 비서실 지시 '🌐 전체 (3명 동시 질문)': 1회 전송으로 세 대상에게 동시에 보내는 소스 목록(표시 순서 고정)
-  var OFFICE_ALL_TARGETS = [
+  // 3명 동시 질문(비서실 지시 '🌐 전체', 에이전트 채팅방 '1회 질문'): 1회 전송으로 세 대상에게 동시에 보내는 소스 목록(표시 순서 고정)
+  var ALL_AGENT_TARGETS = [
     { target: "muse", source: "web" },
     { target: "pickle", source: "pickle" },
     { target: "gemini", source: "gemini" },
@@ -33,7 +33,6 @@
     officeTarget: "muse", // muse | pickle | gemini | all
     officeQuestions: [], // [{ id, text, target, source, sentAt, reply, repliedAt, acked }]
     chatMode: "single", // single | meeting
-    chatTarget: "pickle", // pickle | muse | gemini
     meetingTurns: 4,
     includeGemini: true, // 자동 회의에 제미나이 포함(기본 포함) · '제미나이 제외' 버튼을 누르면 false
     feedItems: [],
@@ -421,20 +420,24 @@
   function updateComposerUI() {
     var meeting = state.chatMode === "meeting";
     var turns = state.meetingTurns;
-    $("meeting-turns").hidden = !meeting;
-    $("gemini-toggle").hidden = !meeting;
-    $("chat-target").hidden = meeting;
+    $("meeting-turns").hidden = !meeting; // 4/6/8턴 알약은 자동 회의일 때만 표시
+    $("gemini-toggle").hidden = false; // '제미나이 제외'는 1회 질문·자동 회의 모두에서 항상 표시
     markPressed($("chat-mode"), selectByData("chat-mode", "mode", state.chatMode), "is-active");
     markPressed($("meeting-turns"), selectByData("meeting-turns", "turns", String(turns)), null);
     var geminiButton = $("exclude-gemini");
     if (geminiButton) {
       // 버튼은 '제미나이 제외' 고정 라벨. 눌린 상태(aria-pressed=true) = 제미나이 제외.
       geminiButton.setAttribute("aria-pressed", state.includeGemini ? "false" : "true");
-      geminiButton.title = state.includeGemini
-        ? "누르면 자동 회의에서 제미나이를 제외해요"
-        : "다시 누르면 자동 회의에 제미나이를 포함해요";
+      if (meeting) {
+        geminiButton.title = state.includeGemini
+          ? "누르면 자동 회의에서 제미나이를 제외해요"
+          : "다시 누르면 자동 회의에 제미나이를 포함해요";
+      } else {
+        geminiButton.title = state.includeGemini
+          ? "누르면 1회 질문에서 제미나이를 제외해요 (2명에게 질문)"
+          : "다시 누르면 1회 질문에 제미나이를 포함해요 (3명에게 질문)";
+      }
     }
-    markPressed($("chat-target"), selectByData("chat-target", "target", state.chatTarget), null);
     markPressed($("office-target"), selectByData("office-target", "target", state.officeTarget), null);
 
     var input = $("chat-input");
@@ -448,15 +451,14 @@
           "🤝 자동 회의 · 메타 뮤즈가 먼저 답하고 피클 AI에게 넘겨요 · 제미나이 제외 · 총 " + turns + "턴";
         input.placeholder = "회의 주제를 적어 주세요 (" + turns + "턴 자동 회의)";
       }
-    } else if (state.chatTarget === "pickle") {
-      $("composer-guide").textContent = "🥒 피클 AI에게 1회 질문을 보내요 · 답변은 28초마다 동기화돼요";
-      input.placeholder = "피클 AI에게 질문을 적어 주세요";
-    } else if (state.chatTarget === "gemini") {
-      $("composer-guide").textContent = "✨ 제미나이에게 1회 질문을 보내요 · 답변은 바로 돌아와요";
-      input.placeholder = "제미나이에게 질문을 적어 주세요";
+    } else if (state.includeGemini) {
+      $("composer-guide").textContent =
+        "🥒 피클 AI · 🎵 메타 뮤즈 · ✨ 제미나이 3명에게 각각 1회 질문해요 · 답변은 28초마다 동기화돼요";
+      input.placeholder = "3명에게 각각 1회 질문할 내용을 적어 주세요 (제미나이 제외 시 2명)";
     } else {
-      $("composer-guide").textContent = "🎵 메타 뮤즈에게 1회 질문을 보내요 · 답변은 28초마다 동기화돼요";
-      input.placeholder = "메타 뮤즈에게 질문을 적어 주세요";
+      $("composer-guide").textContent =
+        "🥒 피클 AI · 🎵 메타 뮤즈 2명에게 각각 1회 질문해요 · 제미나이 제외 · 답변은 28초마다 동기화돼요";
+      input.placeholder = "2명(메타 뮤즈·피클 AI)에게 각각 1회 질문할 내용을 적어 주세요 (제미나이 제외)";
     }
   }
 
@@ -509,15 +511,16 @@
     };
   }
 
-  function formatOfficeAllFailure(failures, successCount) {
+  // 동시 질문(비서실 지시 '🌐 전체', 에이전트 채팅방 '1회 질문')의 부분 실패 한 줄 안내.
+  function formatBatchFailure(total, failures, successCount) {
     var parts = failures.map(function (f) {
       var agent = agentFor(f.entry.source);
       var detail = f.error && f.error.message ? f.error.message : "전송에 실패했어요.";
       return agent.avatar + " " + agent.name + " — " + detail;
     });
     var head = successCount > 0
-      ? "⚠️ 3명 중 " + successCount + "명만 접수됐어요 · 실패: "
-      : "⚠️ 3명 모두 실패했어요 · ";
+      ? "⚠️ " + total + "명 중 " + successCount + "명만 접수됐어요 · 실패: "
+      : "⚠️ " + total + "명 모두 실패했어요 · ";
     return head + parts.join(" / ");
   }
 
@@ -536,7 +539,7 @@
       renderOfficeList();
     }
 
-    var tasks = OFFICE_ALL_TARGETS.map(function (entry, index) {
+    var tasks = ALL_AGENT_TARGETS.map(function (entry, index) {
       var body = { message: text, source: entry.source, meeting_turns: 1 };
       return api("/api/muse-chat/send", { method: "POST", body: body })
         .then(function (item) {
@@ -561,7 +564,7 @@
     if (failures.length && !unauthorized) {
       // 401은 api()가 로그인 화면으로 전환하므로 그 경우엔 문구를 덮지 않는다.
       failures.sort(function (a, b) { return a.order - b.order; });
-      setText("office-error", formatOfficeAllFailure(failures, batch.length));
+      setText("office-error", formatBatchFailure(ALL_AGENT_TARGETS.length, failures, batch.length));
     }
   }
 
@@ -714,6 +717,53 @@
     }
   }
 
+  // 에이전트 채팅방 '1회 질문' 대상: 3명(메타 뮤즈·피클 AI·제미나이), '제미나이 제외'가 켜져 있으면 2명.
+  function chatSingleTargets() {
+    return ALL_AGENT_TARGETS.filter(function (entry) {
+      return state.includeGemini || entry.source !== "gemini";
+    });
+  }
+
+  // '1회 질문': source "web", "pickle", "gemini"를 각각 meeting_turns: 1로 병렬 호출한다.
+  // 일부가 실패해도 성공한 요청은 피드에 그대로 반영하고, 실패한 대상만 한 줄로 안내한다.
+  async function sendChatSingleToAll(text, input) {
+    var targets = chatSingleTargets();
+    var failures = [];
+    var successCount = 0;
+    var unauthorized = false;
+
+    var tasks = targets.map(function (entry, index) {
+      var body = { message: text, source: entry.source, meeting_turns: 1 };
+      return api("/api/muse-chat/send", { method: "POST", body: body })
+        .then(function (item) {
+          if (!item || !item.id) throw new ApiError("응답 형식이 올바르지 않아요.", 0);
+          successCount += 1;
+          return true;
+        })
+        .catch(function (err) {
+          if (err && err.status === 401) unauthorized = true;
+          failures.push({ order: index, entry: entry, error: err || new ApiError("전송에 실패했어요.", 0) });
+          return false;
+        });
+    });
+
+    await Promise.all(tasks);
+
+    if (successCount > 0) {
+      input.value = "";
+      if (state.clearedId) {
+        state.clearedId = null;
+        updateClearButton();
+      }
+      await loadFeed(); // 전송 직후 피드를 한 번 즉시 동기화해 말풍선에 바로 보이게
+    }
+    if (failures.length && !unauthorized) {
+      // 401은 api()가 로그인 화면으로 전환하므로 그 경우엔 문구를 덮지 않는다.
+      failures.sort(function (a, b) { return a.order - b.order; });
+      setText("chat-error", formatBatchFailure(targets.length, failures, successCount));
+    }
+  }
+
   async function sendChatMessage(event) {
     if (event) event.preventDefault();
     if (state.sendingChat) return;
@@ -724,28 +774,27 @@
       input.focus();
       return;
     }
-    var body;
-    if (state.chatMode === "meeting") {
-      body = {
-        message: text,
-        meeting_turns: state.meetingTurns,
-        source: "web",
-        include_gemini: Boolean(state.includeGemini),
-      };
-    } else {
-      body = { message: text, source: sourceForTarget(state.chatTarget), meeting_turns: 1 };
-    }
     state.sendingChat = true;
     setBusy($("chat-send"), true);
     setText("chat-error", "");
     try {
-      await api("/api/muse-chat/send", { method: "POST", body: body });
-      input.value = "";
-      if (state.clearedId) {
-        state.clearedId = null;
-        updateClearButton();
+      if (state.chatMode === "meeting") {
+        var body = {
+          message: text,
+          meeting_turns: state.meetingTurns,
+          source: "web",
+          include_gemini: Boolean(state.includeGemini),
+        };
+        await api("/api/muse-chat/send", { method: "POST", body: body });
+        input.value = "";
+        if (state.clearedId) {
+          state.clearedId = null;
+          updateClearButton();
+        }
+        await loadFeed();
+      } else {
+        await sendChatSingleToAll(text, input);
       }
-      await loadFeed();
     } catch (err) {
       if (err.status !== 401) setText("chat-error", err.message);
     } finally {
@@ -834,9 +883,17 @@
     if (pending.length) {
       var p = pending[pending.length - 1];
       var who = agentFor(p.source).name;
+      var multiSingle = pending.length > 1 && pending.every(function (it) { return !it.meeting_id; });
       if (p.error) text = "⚠️ " + who + " 응답 실패 · 다시 시도해 주세요";
       else if (p.meeting_id) text = "⏳ 다음 답변을 기다려요 · 회의의 " + p.turn_index + "/" + p.max_turns + " (" + who + " 차례)";
-      else text = "⏳ 다음 답변을 기다려요 · " + who + " 차례";
+      else if (multiSingle) {
+        var names = [];
+        pending.forEach(function (it) {
+          var name = agentFor(it.source).name;
+          if (names.indexOf(name) < 0) names.push(name);
+        });
+        text = "⏳ 답변 대기 중 · " + pending.length + "건 (" + names.join(" · ") + ")";
+      } else text = "⏳ 다음 답변을 기다려요 · " + who + " 차례";
     } else if (last && last.meeting_id) {
       text = "✅ 회의 종료 · 회의의 " + last.turn_index + "/" + last.max_turns;
     } else if (last) {
@@ -973,13 +1030,6 @@
       var button = event.target.closest ? event.target.closest("button[data-mode]") : null;
       if (!button) return;
       state.chatMode = button.getAttribute("data-mode") === "meeting" ? "meeting" : "single";
-      updateComposerUI();
-    });
-    $("chat-target").addEventListener("click", function (event) {
-      var button = event.target.closest ? event.target.closest("button[data-target]") : null;
-      if (!button) return;
-      var target = button.getAttribute("data-target");
-      state.chatTarget = target === "pickle" || target === "gemini" ? target : "muse";
       updateComposerUI();
     });
     var excludeGeminiButton = $("exclude-gemini");

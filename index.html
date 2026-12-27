@@ -94,18 +94,13 @@
                 <button class="pill small" type="button" data-turns="6" aria-pressed="false">6턴</button>
                 <button class="pill small" type="button" data-turns="8" aria-pressed="false">8턴</button>
               </div>
-              <div class="pill-row" id="gemini-toggle" hidden>
+              <div class="pill-row" id="gemini-toggle">
                 <button class="pill small" id="exclude-gemini" type="button" aria-pressed="false">✨ 제미나이 제외</button>
               </div>
-              <div class="pill-row" id="chat-target" role="radiogroup" aria-label="1회 질문 대상">
-                <button class="pill small" type="button" data-target="pickle" aria-pressed="true">🥒 피클 AI</button>
-                <button class="pill small" type="button" data-target="muse" aria-pressed="false">🎵 메타 뮤즈</button>
-                <button class="pill small" type="button" data-target="gemini" aria-pressed="false">✨ 제미나이</button>
-              </div>
             </div>
-            <p id="composer-guide" class="composer-guide">🥒 피클 AI에게 1회 질문을 보내요.</p>
+            <p id="composer-guide" class="composer-guide">🥒 피클 AI · 🎵 메타 뮤즈 · ✨ 제미나이 3명에게 각각 1회 질문해요 · 답변은 28초마다 동기화돼요</p>
             <div class="composer-row">
-              <textarea id="chat-input" class="text-input" rows="2" maxlength="4000" placeholder="피클 AI에게 질문을 적어 주세요"></textarea>
+              <textarea id="chat-input" class="text-input" rows="2" maxlength="4000" placeholder="3명에게 각각 1회 질문할 내용을 적어 주세요 (제미나이 제외 시 2명)"></textarea>
               <button id="chat-send" class="primary-button" type="submit">보내기</button>
             </div>
             <p id="chat-error" class="error-text" role="alert"></p>
