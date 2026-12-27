@@ -448,11 +448,11 @@
     if (meeting) {
       if (state.includeGemini) {
         $("composer-guide").textContent =
-          "🤝 자동 회의 · 메타 뮤즈 → 피클 AI → 제미나이 순환 · 총 " + turns + "턴";
+          "🤝 자동 회의 · 피클 AI → 제미나이 → 메타 뮤즈 순환 · 총 " + turns + "턴";
         input.placeholder = "회의 주제를 적어 주세요 (" + turns + "턴 · 제미나이 포함)";
       } else {
         $("composer-guide").textContent =
-          "🤝 자동 회의 · 메타 뮤즈가 먼저 답하고 피클 AI에게 넘겨요 · 제미나이 제외 · 총 " + turns + "턴";
+          "🤝 자동 회의 · 피클 AI가 먼저 답하고 메타 뮤즈에게 넘겨요 · 제미나이 제외 · 총 " + turns + "턴";
         input.placeholder = "회의 주제를 적어 주세요 (" + turns + "턴 자동 회의)";
       }
     } else if (state.chatTarget === "pickle") {
