@@ -42,8 +42,9 @@ window.AI_OFFICE_CONFIG = {
 
 ### 탭 1 · 📋 비서실 지시 (1회 질문)
 
-- 대상 선택: **🎵 메타 뮤즈 / 🥒 피클 AI / ✨ 제미나이**
+- 대상 선택: **🎵 메타 뮤즈 / 🥒 피클 AI / ✨ 제미나이 / 🌐 전체 (3명 동시 질문)**
   - 메타 뮤즈 → `source: "web"`, 피클 AI → `source: "pickle"`, 제미나이 → `source: "gemini"` 로 `POST /api/muse-chat/send`(meeting_turns 1)
+  - **🌐 전체**: 1회 전송으로 `source: "web"`, `"pickle"`, `"gemini"`를 각각 `meeting_turns: 1`로 병렬 호출한다(백엔드 변경 없음). 일부가 실패(예: 제미나이 API 키 오류·503)해도 성공한 요청은 정상 등록·표시하고, 실패한 대상만 한 줄로 안내한다.
   - 제미나이는 릴레이 서버가 Gemini API로 바로 답해 완료된 항목으로 돌려준다 (`GEMINI_API_KEY` 미설정 시 에러 메시지 표시)
 - **25초 폴링**으로 `GET /api/muse-chat/replies`에서 답변을 확인
 - 답변이 화면에 뜨면 즉시 `POST /api/muse-chat/ack` 호출 (확인 처리)
@@ -54,7 +55,7 @@ window.AI_OFFICE_CONFIG = {
 - **🧹 정리 / ↩️ 되돌리기**: 화면 표시에서만 동작(서버 기록은 삭제하지 않음)
 - 입력창 위 **`[1회 질문 / 🤝 자동 회의]`** 토글
   - 자동 회의: **`4턴 / 6턴 / 8턴`** 알약(기본 4턴, 선택은 `sessionStorage`에 저장) → `meeting_turns`로 전송
-  - **`✨ 제미나이 포함`** 알약(선택, 기본 꺼짐) → `include_gemini: true`로 전송하면 `메타 뮤즈 → 피클 AI → 제미나이` 3자 순환 회의
+  - **`✨ 제미나이 제외`** 알약(고정 라벨, 기본 꺼짐 → `include_gemini: true`로 `메타 뮤즈 → 피클 AI → 제미나이` 3자 순환 회의 · 버튼을 누르면 켜짐(선택) = `include_gemini: false`로 제외, 선택은 `sessionStorage`(`aiOffice.excludeGemini`)에 저장)
   - 선택에 따라 안내 문구·placeholder가 바뀐다
 - 자동 회의 UI
   - 1턴 머리말(`[자동 회의 n/m] 주제:`)은 떼고 주제 원문만 노란 말풍선으로 표시

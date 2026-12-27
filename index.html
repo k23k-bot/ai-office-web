@@ -53,6 +53,7 @@
               <button class="pill" type="button" data-target="muse" aria-pressed="true">🎵 메타 뮤즈</button>
               <button class="pill" type="button" data-target="pickle" aria-pressed="false">🥒 피클 AI</button>
               <button class="pill" type="button" data-target="gemini" aria-pressed="false">✨ 제미나이</button>
+              <button class="pill" type="button" data-target="all" aria-pressed="false">🌐 전체 (3명 동시 질문)</button>
             </div>
             <label class="field-label" for="office-input">질문 내용</label>
             <textarea id="office-input" class="text-input" rows="3" maxlength="4000" placeholder="메타 뮤즈에게 물어볼 내용을 적어 주세요"></textarea>
@@ -94,7 +95,7 @@
                 <button class="pill small" type="button" data-turns="8" aria-pressed="false">8턴</button>
               </div>
               <div class="pill-row" id="gemini-toggle" hidden>
-                <button class="pill small" id="include-gemini" type="button" aria-pressed="false">✨ 제미나이 포함</button>
+                <button class="pill small" id="exclude-gemini" type="button" aria-pressed="false">✨ 제미나이 제외</button>
               </div>
               <div class="pill-row" id="chat-target" role="radiogroup" aria-label="1회 질문 대상">
                 <button class="pill small" type="button" data-target="pickle" aria-pressed="true">🥒 피클 AI</button>

@@ -13,22 +13,29 @@
   var SESSION_KEY = "aiOffice.session";
   var QUESTIONS_KEY = "aiOffice.officeQuestions";
   var TURNS_KEY = "aiOffice.meetingTurns";
-  var INCLUDE_GEMINI_KEY = "aiOffice.includeGemini";
+  var INCLUDE_GEMINI_KEY = "aiOffice.includeGemini"; // 예전 토글 시절 키(마이그레이션용)
+  var EXCLUDE_GEMINI_KEY = "aiOffice.excludeGemini"; // "1"이면 제미나이 제외(사용자가 버튼을 직접 누른 경우만)
 
   var OFFICE_POLL_MS = 25000; // 비서실 지시: 25초 폴링
   var CHAT_POLL_MS = 28000; // 에이전트 채팅방: 28초마다 피드 동기화
   var MEETING_TURN_OPTIONS = [4, 6, 8];
+  // 비서실 지시 '🌐 전체 (3명 동시 질문)': 1회 전송으로 세 대상에게 동시에 보내는 소스 목록(표시 순서 고정)
+  var OFFICE_ALL_TARGETS = [
+    { target: "muse", source: "web" },
+    { target: "pickle", source: "pickle" },
+    { target: "gemini", source: "gemini" },
+  ];
   var MEETING_HEADER_RE = /^\s*\[자동\s*회의\s*(\d+)\s*\/\s*(\d+)\]\s*(?:주제\s*[:：]\s*)?/;
 
   var state = {
     session: null,
     tab: "office",
-    officeTarget: "muse", // muse | pickle | gemini
+    officeTarget: "muse", // muse | pickle | gemini | all
     officeQuestions: [], // [{ id, text, target, source, sentAt, reply, repliedAt, acked }]
     chatMode: "single", // single | meeting
     chatTarget: "pickle", // pickle | muse | gemini
     meetingTurns: 4,
-    includeGemini: false, // 자동 회의에 제미나이 포함(선택) → 3자 순환
+    includeGemini: true, // 자동 회의에 제미나이 포함(기본 포함) · '제미나이 제외' 버튼을 누르면 false
     feedItems: [],
     clearedId: null, // 화면 표시만 정리(서버 삭제 아님)
     officeSyncing: false,
@@ -139,10 +146,18 @@
       turns = 0;
     }
     state.meetingTurns = MEETING_TURN_OPTIONS.indexOf(turns) >= 0 ? turns : 4;
+    // 자동 회의 기본값은 '제미나이 포함'. 사용자가 '제미나이 제외' 버튼을 눌러 저장한 경우에만 제외한다.
     try {
-      state.includeGemini = sessionStorage.getItem(INCLUDE_GEMINI_KEY) === "1";
+      state.includeGemini = sessionStorage.getItem(EXCLUDE_GEMINI_KEY) !== "1";
+      if (sessionStorage.getItem(EXCLUDE_GEMINI_KEY) === null) {
+        // 예전 토글 시절에 저장된 '포함' 값("1")이 있으면 새 저장소로 옮긴다. (제외 "0"은 예전 기본값일 수 있어 무시)
+        if (sessionStorage.getItem(INCLUDE_GEMINI_KEY) === "1") {
+          sessionStorage.setItem(EXCLUDE_GEMINI_KEY, "0");
+        }
+        sessionStorage.removeItem(INCLUDE_GEMINI_KEY);
+      }
     } catch (err) {
-      state.includeGemini = false;
+      state.includeGemini = true;
     }
   }
 
@@ -156,7 +171,8 @@
 
   function saveIncludeGemini() {
     try {
-      sessionStorage.setItem(INCLUDE_GEMINI_KEY, state.includeGemini ? "1" : "0");
+      sessionStorage.setItem(EXCLUDE_GEMINI_KEY, state.includeGemini ? "0" : "1");
+      sessionStorage.removeItem(INCLUDE_GEMINI_KEY);
     } catch (err) {
       /* ignore */
     }
@@ -395,6 +411,8 @@
       input.placeholder = "피클 AI에게 물어볼 내용을 적어 주세요";
     } else if (state.officeTarget === "gemini") {
       input.placeholder = "제미나이에게 물어볼 내용을 적어 주세요";
+    } else if (state.officeTarget === "all") {
+      input.placeholder = "메타 뮤즈·피클 AI·제미나이에게 동시에 물어볼 내용을 적어 주세요";
     } else {
       input.placeholder = "메타 뮤즈에게 물어볼 내용을 적어 주세요";
     }
@@ -408,8 +426,14 @@
     $("chat-target").hidden = meeting;
     markPressed($("chat-mode"), selectByData("chat-mode", "mode", state.chatMode), "is-active");
     markPressed($("meeting-turns"), selectByData("meeting-turns", "turns", String(turns)), null);
-    var geminiButton = $("include-gemini");
-    if (geminiButton) geminiButton.setAttribute("aria-pressed", state.includeGemini ? "true" : "false");
+    var geminiButton = $("exclude-gemini");
+    if (geminiButton) {
+      // 버튼은 '제미나이 제외' 고정 라벨. 눌린 상태(aria-pressed=true) = 제미나이 제외.
+      geminiButton.setAttribute("aria-pressed", state.includeGemini ? "false" : "true");
+      geminiButton.title = state.includeGemini
+        ? "누르면 자동 회의에서 제미나이를 제외해요"
+        : "다시 누르면 자동 회의에 제미나이를 포함해요";
+    }
     markPressed($("chat-target"), selectByData("chat-target", "target", state.chatTarget), null);
     markPressed($("office-target"), selectByData("office-target", "target", state.officeTarget), null);
 
@@ -421,7 +445,7 @@
         input.placeholder = "회의 주제를 적어 주세요 (" + turns + "턴 · 제미나이 포함)";
       } else {
         $("composer-guide").textContent =
-          "🤝 자동 회의 · 메타 뮤즈가 먼저 답하고 피클 AI에게 넘겨요 · 총 " + turns + "턴";
+          "🤝 자동 회의 · 메타 뮤즈가 먼저 답하고 피클 AI에게 넘겨요 · 제미나이 제외 · 총 " + turns + "턴";
         input.placeholder = "회의 주제를 적어 주세요 (" + turns + "턴 자동 회의)";
       }
     } else if (state.chatTarget === "pickle") {
@@ -471,6 +495,76 @@
 
   /* ------------------------------------------------------------ 탭 1: 비서실 지시 */
 
+  function officeQuestionFromItem(text, target, source, item) {
+    var immediateReply = item && item.status === "done" && item.reply ? item.reply : null;
+    return {
+      id: item.id,
+      text: text,
+      target: target,
+      source: source,
+      sentAt: item.created_at,
+      reply: immediateReply,
+      repliedAt: immediateReply ? item.replied_at || null : null,
+      acked: false,
+    };
+  }
+
+  function formatOfficeAllFailure(failures, successCount) {
+    var parts = failures.map(function (f) {
+      var agent = agentFor(f.entry.source);
+      var detail = f.error && f.error.message ? f.error.message : "전송에 실패했어요.";
+      return agent.avatar + " " + agent.name + " — " + detail;
+    });
+    var head = successCount > 0
+      ? "⚠️ 3명 중 " + successCount + "명만 접수됐어요 · 실패: "
+      : "⚠️ 3명 모두 실패했어요 · ";
+    return head + parts.join(" / ");
+  }
+
+  // '🌐 전체 (3명 동시 질문)': source "web", "pickle", "gemini"를 병렬 호출하고,
+  // 일부가 실패해도 성공한 응답은 바로 등록·표시하며 실패한 대상만 한 줄로 안내한다.
+  async function sendOfficeQuestionToAll(text, input) {
+    var previous = state.officeQuestions.slice();
+    var batch = []; // [{ order, question }] — 성공한 것만, 도착 순서와 무관하게 표시 순서 고정
+    var failures = [];
+    var unauthorized = false;
+
+    function rebuild() {
+      var ordered = batch.slice().sort(function (a, b) { return a.order - b.order; }).map(function (b) { return b.question; });
+      state.officeQuestions = ordered.concat(previous);
+      saveOfficeQuestions();
+      renderOfficeList();
+    }
+
+    var tasks = OFFICE_ALL_TARGETS.map(function (entry, index) {
+      var body = { message: text, source: entry.source, meeting_turns: 1 };
+      return api("/api/muse-chat/send", { method: "POST", body: body })
+        .then(function (item) {
+          if (!item || !item.id) throw new ApiError("응답 형식이 올바르지 않아요.", 0);
+          batch.push({ order: index, question: officeQuestionFromItem(text, entry.target, entry.source, item) });
+          rebuild();
+          return true;
+        })
+        .catch(function (err) {
+          if (err && err.status === 401) unauthorized = true;
+          failures.push({ order: index, entry: entry, error: err || new ApiError("전송에 실패했어요.", 0) });
+          return false;
+        });
+    });
+
+    await Promise.all(tasks);
+
+    if (batch.length) {
+      input.value = "";
+      syncOfficeReplies(); // 완료된 답변(제미나이 등)이 있으면 즉시 /api/muse-chat/ack 호출
+    }
+    if (failures.length && !unauthorized) {
+      // 401은 api()가 로그인 화면으로 전환하므로 그 경우엔 문구를 덮지 않는다.
+      failures.sort(function (a, b) { return a.order - b.order; });
+      setText("office-error", formatOfficeAllFailure(failures, batch.length));
+    }
+  }
+
   async function sendOfficeQuestion() {
     if (state.sendingOffice) return;
     var input = $("office-input");
@@ -486,22 +580,16 @@
     setBusy($("office-send"), true);
     setText("office-error", "");
     try {
+      if (target === "all") {
+        await sendOfficeQuestionToAll(text, input);
+        return;
+      }
       var item = await api("/api/muse-chat/send", {
         method: "POST",
         body: { message: text, source: source, meeting_turns: 1 },
       });
       input.value = "";
-      var immediateReply = item && item.status === "done" && item.reply ? item.reply : null;
-      state.officeQuestions.unshift({
-        id: item.id,
-        text: text,
-        target: target,
-        source: source,
-        sentAt: item.created_at,
-        reply: immediateReply,
-        repliedAt: immediateReply ? item.replied_at || null : null,
-        acked: false,
-      });
+      state.officeQuestions.unshift(officeQuestionFromItem(text, target, source, item));
       saveOfficeQuestions();
       renderOfficeList(); // 제미나이 답변처럼 바로 완료된 경우 즉시 표시
       syncOfficeReplies(); // 완료된 답변이면 이 안에서 즉시 /api/muse-chat/ack 호출
@@ -869,7 +957,7 @@
       var button = event.target.closest ? event.target.closest("button[data-target]") : null;
       if (!button) return;
       var target = button.getAttribute("data-target");
-      state.officeTarget = target === "pickle" || target === "gemini" ? target : "muse";
+      state.officeTarget = target === "pickle" || target === "gemini" || target === "all" ? target : "muse";
       markPressed($("office-target"), button, null);
       updateOfficePlaceholder();
     });
@@ -894,11 +982,14 @@
       state.chatTarget = target === "pickle" || target === "gemini" ? target : "muse";
       updateComposerUI();
     });
-    $("include-gemini").addEventListener("click", function () {
-      state.includeGemini = !state.includeGemini;
-      saveIncludeGemini();
-      updateComposerUI();
-    });
+    var excludeGeminiButton = $("exclude-gemini");
+    if (excludeGeminiButton) {
+      excludeGeminiButton.addEventListener("click", function () {
+        state.includeGemini = !state.includeGemini;
+        saveIncludeGemini();
+        updateComposerUI();
+      });
+    }
     $("meeting-turns").addEventListener("click", function (event) {
       var button = event.target.closest ? event.target.closest("button[data-turns]") : null;
       if (!button) return;

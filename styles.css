@@ -393,6 +393,7 @@ textarea:focus-visible {
   color: var(--danger);
   font-size: 13px;
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .error-text:empty {
