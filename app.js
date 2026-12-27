@@ -5,6 +5,9 @@
  * - API 호출이 401이면 자동 로그아웃 화면으로 복귀한다.
  * - 방법 A(추가 비용 0원): /api/agent-chat/feed 응답을 localStorage(FEED_CACHE_KEY)에 id 기준으로 병합·캐시한다.
  *   서버 재배포로 피드가 비어도 캐시된 대화가 화면에 그대로 유지된다.
+ * - 다중 회의방(/api/rooms): 상단 칩 바에서 방 전환·생성·삭제, 메시지는 현재 방의 room_id로 전송한다.
+ * - 하이라이트·태그·메모(/api/annotations): localStorage(ANNOTATIONS_KEY) 캐시와 서버를 updated_at 최신 우선으로 병합한다.
+ *   로컬 캐시가 서버보다 새로우면 /api/admin/import-annotations로 서버에 되돌려 복원한다.
  */
 (function () {
   "use strict";
@@ -16,7 +19,16 @@
   var SESSION_KEY = "aiOffice.session";
   var SESSION_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 서버가 expires_in을 안 주면 30일로 간주
   var FEED_CACHE_KEY = "aiOffice.feedCache"; // localStorage: 피드 자동 캐시(방법 A · 0원)
-  var FEED_CACHE_LIMIT = 100; // 캐시·병합 후 최대 보관 건수(서버 피드 limit=100과 동일)
+  var FEED_CACHE_LIMIT = 300; // 캐시·병합 후 최대 보관 건수(서버 보관 한도 300건과 동일)
+  var ANNOTATIONS_KEY = "aiOffice.annotations"; // localStorage: 하이라이트·태그·메모 캐시(서버와 병합)
+  var CURRENT_ROOM_KEY = "aiOffice.currentRoom"; // 마지막으로 보던 회의방 id
+  var MEMO_MAX_CHARS = 500; // 서버와 동일
+  var ROOM_NAME_MAX_CHARS = 30; // 서버와 동일
+  var ANNOTATION_TAGS = [
+    { key: "idea", label: "💡 아이디어" },
+    { key: "todo", label: "✅ 할 일" },
+    { key: "check", label: "⚠️ 확인" },
+  ];
   var QUESTIONS_KEY = "aiOffice.officeQuestions";
   var TURNS_KEY = "aiOffice.meetingTurns";
   var INCLUDE_GEMINI_KEY = "aiOffice.includeGemini"; // 예전 토글 시절 키(마이그레이션용)
@@ -46,6 +58,17 @@
     meetingTurns: 4,
     includeGemini: true, // 자동 회의에 제미나이 포함(기본 포함) · '제미나이 제외' 버튼을 누르면 false
     feedItems: [],
+    rooms: [{ id: "general", name: "기본 방", created_at: null }], // 회의방 목록(기본 방 항상 첫 번째)
+    currentRoomId: "general", // 현재 선택된 회의방 id
+    roomBusy: false, // 방 생성/삭제 요청 진행 중
+    annotations: {}, // item_id -> { item_id, highlighted, tag, memo, updated_at }
+    annotationSeq: {}, // item_id -> number (늦게 도착한 응답이 최신 상태를 덮지 않게)
+    annotationsLoaded: false,
+    focusOnly: false, // 🖍️ 모아 보기 필터
+    memoEditing: null, // 인라인 메모 입력창이 열린 item_id
+    memoDrafts: {}, // item_id -> 입력 중인 메모
+    memoTextarea: null, // 열려 있는 메모 입력창 참조(포커스용)
+    memoCounter: null, // 열려 있는 메모 글자 수 표시 참조
     clearedId: null, // 화면 표시만 정리(서버 삭제 아님)
     officeSyncing: false,
     ackPending: {},
@@ -221,6 +244,124 @@
     state.clearedId = null;
   }
 
+  /* ------------------------------------------------------------ 회의방 · 하이라이트/메모 저장소 */
+
+  function isValidTag(tag) {
+    return tag === "idea" || tag === "todo" || tag === "check";
+  }
+
+  function trimText(value) {
+    return String(value === undefined || value === null ? "" : value).replace(/^\s+|\s+$/g, "");
+  }
+
+  function normalizeAnnotation(itemId, raw) {
+    if (!itemId || typeof itemId !== "string") return null;
+    if (!raw || typeof raw !== "object") return null;
+    var memo = raw.memo === undefined || raw.memo === null ? "" : String(raw.memo);
+    if (memo.length > MEMO_MAX_CHARS) memo = memo.slice(0, MEMO_MAX_CHARS);
+    memo = trimText(memo);
+    var updated = typeof raw.updated_at === "string" && raw.updated_at ? raw.updated_at : "1970-01-01T00:00:00.000Z";
+    return {
+      item_id: itemId,
+      highlighted: Boolean(raw.highlighted),
+      tag: isValidTag(raw.tag) ? raw.tag : null,
+      memo: memo,
+      updated_at: updated,
+    };
+  }
+
+  function annotationIsEmpty(ann) {
+    return !ann || (!ann.highlighted && !ann.tag && !trimText(ann.memo || ""));
+  }
+
+  function annotationTime(ann) {
+    var parsed = ann && ann.updated_at ? Date.parse(ann.updated_at) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  function normalizeAnnotationMap(raw) {
+    var out = {};
+    if (!raw || typeof raw !== "object") return out;
+    Object.keys(raw).forEach(function (key) {
+      var entry = raw[key];
+      var itemId = entry && typeof entry.item_id === "string" && entry.item_id ? entry.item_id : key;
+      var ann = normalizeAnnotation(itemId, entry);
+      if (ann && !annotationIsEmpty(ann)) out[itemId] = ann;
+    });
+    return out;
+  }
+
+  // 두 annotation 맵을 updated_at 최신 우선으로 병합한다(같으면 incoming 우선).
+  function mergeAnnotations(base, incoming) {
+    var merged = {};
+    Object.keys(base || {}).forEach(function (id) {
+      merged[id] = base[id];
+    });
+    Object.keys(incoming || {}).forEach(function (id) {
+      var next = normalizeAnnotation(id, incoming[id]);
+      if (!next || annotationIsEmpty(next)) return;
+      var prev = merged[id];
+      if (!prev || annotationTime(next) >= annotationTime(prev)) merged[id] = next;
+    });
+    return merged;
+  }
+
+  function loadAnnotationsCache() {
+    try {
+      var raw = localStorage.getItem(ANNOTATIONS_KEY);
+      if (!raw) return {};
+      return normalizeAnnotationMap(JSON.parse(raw));
+    } catch (err) {
+      return {};
+    }
+  }
+
+  function saveAnnotationsCache(annotations) {
+    try {
+      localStorage.setItem(ANNOTATIONS_KEY, JSON.stringify(annotations || {}));
+    } catch (err) {
+      /* 저장 실패해도 화면 표시는 그대로 동작 */
+    }
+  }
+
+  function loadCurrentRoomId() {
+    try {
+      return localStorage.getItem(CURRENT_ROOM_KEY) || "general";
+    } catch (err) {
+      return "general";
+    }
+  }
+
+  function saveCurrentRoomId(roomId) {
+    try {
+      localStorage.setItem(CURRENT_ROOM_KEY, roomId || "general");
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  function normalizeRooms(list) {
+    var out = [];
+    var seen = {};
+    (list || []).forEach(function (room) {
+      if (!room || typeof room.id !== "string" || !room.id || seen[room.id]) return;
+      seen[room.id] = true;
+      out.push({
+        id: room.id,
+        name: typeof room.name === "string" && room.name ? room.name : room.id,
+        created_at: room.created_at || null,
+      });
+    });
+    var general = [];
+    var rest = [];
+    out.forEach(function (room) {
+      if (room.id === "general") general.push({ id: "general", name: "기본 방", created_at: room.created_at });
+      else rest.push(room);
+    });
+    if (!general.length) general.push({ id: "general", name: "기본 방", created_at: null });
+    return general.concat(rest);
+  }
+
   function saveOfficeQuestions() {
     try {
       var plain = state.officeQuestions.map(function (q) {
@@ -374,6 +515,8 @@
     state.session = null;
     state.promptSettings = null;
     state.promptBusy = false;
+    state.memoEditing = null;
+    state.memoDrafts = {};
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
@@ -396,12 +539,15 @@
     updateClearButton();
     updateComposerUI();
     updateOfficePlaceholder();
+    renderRoomBar();
     renderOfficeList();
     renderChat();
     updatePromptCount();
     updatePromptButtons();
     startTimers();
+    loadRooms();
     loadFeed();
+    loadAnnotations();
     syncOfficeReplies();
     if (state.tab === "prompt") loadPromptSettings();
   }
@@ -487,6 +633,8 @@
     state.session = null;
     state.promptSettings = null;
     state.promptBusy = false;
+    state.memoEditing = null;
+    state.memoDrafts = {};
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
@@ -513,8 +661,10 @@
     $("panel-chat").hidden = state.tab !== "chat";
     $("panel-prompt").hidden = state.tab !== "prompt";
     if (state.tab === "chat") {
+      renderRoomBar();
       renderChat();
       loadFeed();
+      loadAnnotations();
     } else if (state.tab === "prompt") {
       // 프롬프트 탭을 열 때마다 최신 값으로 다시 불러온다
       loadPromptSettings();
@@ -860,11 +1010,11 @@
   async function loadFeed() {
     if (!state.session) return;
     try {
-      var data = await api("/api/agent-chat/feed?limit=100");
+      var data = await api("/api/agent-chat/feed?limit=200");
       var serverItems = data && Array.isArray(data.items) ? data.items : [];
       // 방법 A(0원): 서버 피드가 Render 재배포 등으로 비어 있거나 일시적으로 0건을 내려줘도
       // localStorage 캐시(및 이미 표시 중인 대화)와 id 기준으로 병합해 캐시된 대화를 그대로 유지한다.
-      // 같은 id는 서버 응답이 우선(답변 도착·상태 갱신 반영), created_at 오름차순·최대 100건.
+      // 같은 id는 서버 응답이 우선(답변 도착·상태 갱신 반영), created_at 오름차순·최대 300건.
       state.feedItems = mergeFeedItems(state.feedItems, serverItems);
       saveFeedCache(state.feedItems);
       renderChat();
@@ -878,6 +1028,368 @@
         $("chat-status").textContent = "⚠️ 피드를 불러오지 못했어요: " + err.message;
       }
     }
+  }
+
+  /* ------------------------------------------------------------ 다중 회의방 */
+
+  async function loadRooms() {
+    if (!state.session) return;
+    try {
+      var beforeRooms = JSON.stringify(state.rooms);
+      var beforeRoom = state.currentRoomId;
+      var data = await api("/api/rooms");
+      state.rooms = normalizeRooms(data && data.rooms);
+      if (!state.rooms.some(function (room) { return room.id === state.currentRoomId; })) {
+        state.currentRoomId = "general";
+        saveCurrentRoomId("general");
+      }
+      renderRoomBar();
+      if (JSON.stringify(state.rooms) !== beforeRooms || state.currentRoomId !== beforeRoom) renderChat();
+    } catch (err) {
+      if (err.status !== 401) {
+        // 서버에 연결하지 못해도 기본 방은 보여 준다.
+        if (!state.rooms.some(function (room) { return room.id === state.currentRoomId; })) {
+          state.currentRoomId = "general";
+        }
+        renderRoomBar();
+      }
+    }
+  }
+
+  function renderRoomBar() {
+    var bar = $("room-bar");
+    if (!bar) return;
+    bar.textContent = "";
+    var activeSelect = null;
+    state.rooms.forEach(function (room) {
+      var active = room.id === state.currentRoomId;
+      var item = create("div", "room-item" + (active ? " is-active" : ""));
+      var select = create("button", "room-chip", room.name);
+      select.type = "button";
+      select.setAttribute("role", "tab");
+      select.setAttribute("aria-selected", active ? "true" : "false");
+      select.setAttribute("data-room-id", room.id);
+      select.title = room.name;
+      select.addEventListener("click", function () {
+        selectRoom(room.id);
+      });
+      item.append(select);
+      if (active) activeSelect = select;
+      if (room.id !== "general") {
+        var remove = create("button", "room-del", "×");
+        remove.type = "button";
+        remove.setAttribute("data-room-delete", room.id);
+        remove.setAttribute("aria-label", room.name + " 방 삭제");
+        remove.title = "방 삭제";
+        remove.addEventListener("click", function (event) {
+          if (event && event.stopPropagation) event.stopPropagation();
+          requestDeleteRoom(room);
+        });
+        item.append(remove);
+      }
+      bar.append(item);
+    });
+    var add = create("button", "room-add", "+ 새 방");
+    add.type = "button";
+    add.setAttribute("data-room-add", "1");
+    add.addEventListener("click", openRoomModal);
+    bar.append(add);
+    // 가로 스크롤 바에서 지금 선택한 방 칩이 보이게 한다(하네스 DOM은 scrollIntoView 없음).
+    if (activeSelect && typeof activeSelect.scrollIntoView === "function") {
+      try {
+        activeSelect.scrollIntoView({ block: "nearest", inline: "nearest" });
+      } catch (err) {
+        /* ignore */
+      }
+    }
+  }
+
+  function selectRoom(roomId) {
+    var exists = state.rooms.some(function (room) { return room.id === roomId; });
+    var target = exists ? roomId : "general";
+    if (state.currentRoomId === target) {
+      renderRoomBar();
+      return;
+    }
+    state.currentRoomId = target;
+    state.clearedId = null;
+    state.memoEditing = null;
+    state.memoDrafts = {};
+    saveCurrentRoomId(target);
+    setText("room-error", "");
+    updateClearButton();
+    renderRoomBar();
+    renderChat();
+  }
+
+  function openRoomModal() {
+    var modal = $("room-modal");
+    if (!modal) return;
+    modal.hidden = false;
+    setText("room-modal-error", "");
+    var input = $("room-name-input");
+    if (input) {
+      input.value = "";
+      try { input.focus(); } catch (err) { /* ignore */ }
+    }
+  }
+
+  function closeRoomModal() {
+    var modal = $("room-modal");
+    if (modal) modal.hidden = true;
+    setText("room-modal-error", "");
+  }
+
+  async function createRoomFromModal() {
+    if (state.roomBusy) return;
+    var input = $("room-name-input");
+    var name = String(input && input.value !== undefined ? input.value : "")
+      .replace(/\s+/g, " ")
+      .replace(/^\s+|\s+$/g, "");
+    if (!name) {
+      setText("room-modal-error", "방 이름을 입력해 주세요.");
+      return;
+    }
+    if (name.length > ROOM_NAME_MAX_CHARS) {
+      setText("room-modal-error", "방 이름은 " + ROOM_NAME_MAX_CHARS + "자 이하로 입력해 주세요.");
+      return;
+    }
+    state.roomBusy = true;
+    setBusy($("room-create"), true);
+    setText("room-modal-error", "");
+    try {
+      var data = await api("/api/rooms", { method: "POST", body: { name: name } });
+      var room = data && data.room;
+      if (!room || typeof room.id !== "string") throw new ApiError("방을 만들지 못했어요.", 0);
+      if (!state.rooms.some(function (r) { return r.id === room.id; })) state.rooms.push(room);
+      state.rooms = normalizeRooms(state.rooms);
+      closeRoomModal();
+      state.currentRoomId = ""; // 새 방으로 강제 전환
+      selectRoom(room.id);
+    } catch (err) {
+      if (err && err.status === 401) {
+        closeRoomModal();
+        return;
+      }
+      setText("room-modal-error", (err && err.message) || "방을 만들지 못했어요.");
+    } finally {
+      state.roomBusy = false;
+      setBusy($("room-create"), false);
+    }
+  }
+
+  function requestDeleteRoom(room) {
+    if (!room || room.id === "general" || state.roomBusy) return;
+    var message = "‘" + room.name + "’ 방과 이 방의 대화를 삭제할까요? 되돌릴 수 없어요.";
+    var confirmed = false;
+    try {
+      if (typeof window.confirm === "function") confirmed = Boolean(window.confirm(message));
+    } catch (err) {
+      confirmed = false;
+    }
+    if (!confirmed) return;
+    deleteRoom(room.id);
+  }
+
+  async function deleteRoom(roomId) {
+    state.roomBusy = true;
+    setText("room-error", "");
+    try {
+      try {
+        await api("/api/rooms/" + encodeURIComponent(roomId), { method: "DELETE" });
+      } catch (err) {
+        if (err && err.status === 401) return;
+        if (!err || err.status !== 404) throw err;
+      }
+      removeRoomLocally(roomId);
+    } catch (err) {
+      setText("room-error", (err && err.message) || "방을 삭제하지 못했어요.");
+    } finally {
+      state.roomBusy = false;
+    }
+  }
+
+  function removeRoomLocally(roomId) {
+    // 서버에서 지워진 방의 메시지·annotation을 로컬 캐시에서도 정리한다.
+    var remaining = [];
+    state.feedItems.forEach(function (item) {
+      var itemRoom = item.room_id || "general";
+      if (itemRoom === roomId) {
+        delete state.annotations[item.id];
+        if (state.memoEditing === item.id) state.memoEditing = null;
+        delete state.memoDrafts[item.id];
+      } else {
+        remaining.push(item);
+      }
+    });
+    state.feedItems = remaining;
+    saveFeedCache(remaining);
+    saveAnnotationsCache(state.annotations);
+    state.rooms = state.rooms.filter(function (room) { return room.id !== roomId; });
+    if (state.currentRoomId === roomId) {
+      state.currentRoomId = "";
+      selectRoom("general");
+    } else {
+      renderRoomBar();
+      renderChat();
+    }
+  }
+
+  /* ------------------------------------------------------------ 하이라이트·태그·메모 */
+
+  function annotationFor(itemId) {
+    var ann = state.annotations[itemId];
+    return ann && !annotationIsEmpty(ann) ? ann : null;
+  }
+
+  function hasAnnotation(itemId) {
+    return Boolean(annotationFor(itemId));
+  }
+
+  function applyLocalAnnotation(itemId, next) {
+    if (annotationIsEmpty(next)) delete state.annotations[itemId];
+    else state.annotations[itemId] = next;
+    saveAnnotationsCache(state.annotations);
+    renderChat();
+  }
+
+  async function pushAnnotation(itemId) {
+    if (!state.session) return;
+    var ann = state.annotations[itemId];
+    var seq = (state.annotationSeq[itemId] || 0) + 1;
+    state.annotationSeq[itemId] = seq;
+    try {
+      if (!ann || annotationIsEmpty(ann)) {
+        await api("/api/annotations/" + encodeURIComponent(itemId), { method: "DELETE" });
+        return;
+      }
+      var data = await api("/api/annotations/" + encodeURIComponent(itemId), {
+        method: "PUT",
+        body: { highlighted: Boolean(ann.highlighted), tag: ann.tag || null, memo: ann.memo || "" },
+      });
+      if (state.annotationSeq[itemId] !== seq) return;
+      if (data && data.deleted) {
+        delete state.annotations[itemId];
+      } else if (data && data.annotation) {
+        var saved = normalizeAnnotation(itemId, data.annotation);
+        if (saved && !annotationIsEmpty(saved)) state.annotations[itemId] = saved;
+      }
+      saveAnnotationsCache(state.annotations);
+      renderChat();
+    } catch (err) {
+      /* 오프라인·서버 오류(404 포함): 로컬 캐시에 남겨 두고 다음 동기화 때 서버로 복원한다. */
+    }
+  }
+
+  async function loadAnnotations() {
+    if (!state.session) return;
+    try {
+      var data = await api("/api/annotations");
+      var server = normalizeAnnotationMap(data && data.annotations);
+      var before = JSON.stringify(state.annotations);
+      var merged = mergeAnnotations(state.annotations, server);
+      // 로컬 캐시가 서버보다 새롭거나 서버에 없는 항목은 백업 복원 API로 서버에 되돌려 보낸다(Render 재배포 대비).
+      var recover = [];
+      Object.keys(merged).forEach(function (id) {
+        var mine = merged[id];
+        var theirs = server[id];
+        if (!theirs || annotationTime(mine) > annotationTime(theirs)) recover.push(mine);
+      });
+      state.annotations = merged;
+      state.annotationsLoaded = true;
+      if (JSON.stringify(merged) !== before) {
+        saveAnnotationsCache(merged);
+        renderChat();
+      }
+      if (recover.length) restoreAnnotationsToServer(recover.slice(0, 500));
+    } catch (err) {
+      /* 401은 api()가 처리. 오프라인이면 캐시된 annotation을 그대로 유지한다. */
+    }
+  }
+
+  async function restoreAnnotationsToServer(entries) {
+    if (!state.session || !entries.length) return;
+    try {
+      await api("/api/admin/import-annotations", { method: "POST", body: { annotations: entries } });
+    } catch (err) {
+      /* 다음 동기화에서 다시 시도 */
+    }
+  }
+
+  function toggleHighlight(itemId) {
+    var current = annotationFor(itemId);
+    var next = normalizeAnnotation(itemId, {
+      highlighted: current ? !current.highlighted : true,
+      tag: current ? current.tag : null,
+      memo: current ? current.memo : "",
+      updated_at: new Date().toISOString(),
+    });
+    applyLocalAnnotation(itemId, next);
+    pushAnnotation(itemId);
+  }
+
+  function setAnnotationTag(itemId, tag) {
+    var current =
+      annotationFor(itemId) || normalizeAnnotation(itemId, { highlighted: true, updated_at: new Date().toISOString() });
+    var next = normalizeAnnotation(itemId, {
+      highlighted: current.highlighted,
+      tag: current.tag === tag ? null : tag,
+      memo: current.memo,
+      updated_at: new Date().toISOString(),
+    });
+    applyLocalAnnotation(itemId, next);
+    pushAnnotation(itemId);
+  }
+
+  function openMemoEditor(itemId) {
+    var current = annotationFor(itemId);
+    state.memoEditing = itemId;
+    state.memoDrafts[itemId] = current ? current.memo || "" : "";
+    renderChat();
+  }
+
+  function closeMemoEditor(itemId) {
+    if (state.memoEditing === itemId) state.memoEditing = null;
+    delete state.memoDrafts[itemId];
+    renderChat();
+  }
+
+  function saveMemo(itemId) {
+    var draft = state.memoDrafts[itemId] === undefined ? "" : state.memoDrafts[itemId];
+    var current = annotationFor(itemId);
+    var next = normalizeAnnotation(itemId, {
+      highlighted: current ? current.highlighted : false,
+      tag: current ? current.tag : null,
+      memo: draft,
+      updated_at: new Date().toISOString(),
+    });
+    state.memoEditing = null;
+    delete state.memoDrafts[itemId];
+    applyLocalAnnotation(itemId, next);
+    pushAnnotation(itemId);
+  }
+
+  function deleteMemo(itemId) {
+    var current = annotationFor(itemId);
+    if (!current) {
+      closeMemoEditor(itemId);
+      return;
+    }
+    var next = normalizeAnnotation(itemId, {
+      highlighted: current.highlighted,
+      tag: current.tag,
+      memo: "",
+      updated_at: new Date().toISOString(),
+    });
+    state.memoEditing = null;
+    delete state.memoDrafts[itemId];
+    applyLocalAnnotation(itemId, next);
+    pushAnnotation(itemId);
+  }
+
+  function toggleFocusOnly() {
+    state.focusOnly = !state.focusOnly;
+    renderChat();
   }
 
   // 에이전트 채팅방 '1회 질문' 대상: 개별(muse/pickle/gemini) 1명, 또는 '🌐 전체'(3명 · '제미나이 제외'가 켜져 있으면 2명).
@@ -903,7 +1415,7 @@
     var unauthorized = false;
 
     var tasks = targets.map(function (entry, index) {
-      var body = { message: text, source: entry.source, meeting_turns: 1 };
+      var body = { message: text, source: entry.source, meeting_turns: 1, room_id: state.currentRoomId };
       return api("/api/muse-chat/send", { method: "POST", body: body })
         .then(function (item) {
           if (!item || !item.id) throw new ApiError("응답 형식이 올바르지 않아요.", 0);
@@ -954,6 +1466,7 @@
           meeting_turns: state.meetingTurns,
           source: "web",
           include_gemini: Boolean(state.includeGemini),
+          room_id: state.currentRoomId,
         };
         await api("/api/muse-chat/send", { method: "POST", body: body });
         input.value = "";
@@ -990,6 +1503,10 @@
 
   function renderAgentBubble(item) {
     var agent = agentFor(item.source);
+    var ann = annotationFor(item.id);
+    var highlighted = Boolean(ann && ann.highlighted);
+    var hasMemo = Boolean(ann && ann.memo);
+    var memoOpen = state.memoEditing === item.id;
     var wrap = create("div", "msg msg--agent");
     var row = create("div", "msg-row");
     row.append(create("div", "avatar avatar--" + agent.key, agent.avatar));
@@ -1000,7 +1517,101 @@
     if (item.meeting_id) meta.append(create("span", "turn-badge", turnBadge(item)));
     meta.append(create("time", "msg-time", formatTime(item.replied_at || item.created_at)));
     body.append(meta);
-    body.append(create("div", "bubble bubble--" + agent.key, item.reply || ""));
+    body.append(create("div", "bubble bubble--" + agent.key + (highlighted ? " is-highlighted" : ""), item.reply || ""));
+
+    // 컴팩트 액션 줄: 🖍️ 하이라이트 토글 · 📝 메모 토글
+    var actions = create("div", "annot-actions");
+    var hlButton = create("button", "annot-btn" + (highlighted ? " is-on" : ""), "🖍️ 하이라이트");
+    hlButton.type = "button";
+    hlButton.setAttribute("aria-pressed", highlighted ? "true" : "false");
+    hlButton.setAttribute("data-annot-highlight", item.id);
+    hlButton.addEventListener("click", function () {
+      toggleHighlight(item.id);
+    });
+    actions.append(hlButton);
+
+    var memoButton = create("button", "annot-btn" + (hasMemo || memoOpen ? " is-on" : ""), "📝 메모");
+    memoButton.type = "button";
+    memoButton.setAttribute("aria-pressed", hasMemo || memoOpen ? "true" : "false");
+    memoButton.setAttribute("data-annot-memo", item.id);
+    memoButton.addEventListener("click", function () {
+      if (memoOpen) closeMemoEditor(item.id);
+      else openMemoEditor(item.id);
+    });
+    actions.append(memoButton);
+    body.append(actions);
+
+    if (highlighted) {
+      var tags = create("div", "annot-tags");
+      ANNOTATION_TAGS.forEach(function (entry) {
+        var chip = create("button", "tag-chip tag-chip--" + entry.key, entry.label);
+        chip.type = "button";
+        var pressed = Boolean(ann && ann.tag === entry.key);
+        chip.setAttribute("aria-pressed", pressed ? "true" : "false");
+        chip.setAttribute("data-annot-tag", entry.key);
+        chip.addEventListener("click", function () {
+          setAnnotationTag(item.id, entry.key);
+        });
+        tags.append(chip);
+      });
+      body.append(tags);
+    }
+
+    if (memoOpen) {
+      var editor = create("div", "memo-editor");
+      var textarea = create("textarea", "text-input memo-input");
+      textarea.value = state.memoDrafts[item.id] !== undefined ? state.memoDrafts[item.id] : (ann && ann.memo) || "";
+      textarea.setAttribute("maxlength", String(MEMO_MAX_CHARS));
+      textarea.setAttribute("data-memo-input", item.id);
+      textarea.setAttribute("placeholder", "이 말풍선에 남길 메모 (최대 500자)");
+      textarea.setAttribute("aria-label", agent.name + " 답변 메모");
+      textarea.addEventListener("input", function () {
+        state.memoDrafts[item.id] = textarea.value;
+        if (state.memoCounter) {
+          state.memoCounter.textContent = String(textarea.value || "").length + " / " + MEMO_MAX_CHARS;
+        }
+      });
+      state.memoTextarea = textarea;
+      editor.append(textarea);
+      var editorActions = create("div", "memo-editor-actions");
+      var save = create("button", "memo-save", "저장");
+      save.type = "button";
+      save.setAttribute("data-memo-save", item.id);
+      save.addEventListener("click", function () {
+        saveMemo(item.id);
+      });
+      editorActions.append(save);
+      var cancel = create("button", "memo-cancel", "취소");
+      cancel.type = "button";
+      cancel.setAttribute("data-memo-cancel", item.id);
+      cancel.addEventListener("click", function () {
+        closeMemoEditor(item.id);
+      });
+      editorActions.append(cancel);
+      if (hasMemo) {
+        var removeMemo = create("button", "memo-delete", "삭제");
+        removeMemo.type = "button";
+        removeMemo.setAttribute("data-memo-delete", item.id);
+        removeMemo.addEventListener("click", function () {
+          deleteMemo(item.id);
+        });
+        editorActions.append(removeMemo);
+      }
+      var counter = create("span", "memo-count", "");
+      counter.setAttribute("data-memo-count", item.id);
+      counter.textContent = String(textarea.value || "").length + " / " + MEMO_MAX_CHARS;
+      state.memoCounter = counter;
+      editorActions.append(counter);
+      editor.append(editorActions);
+      body.append(editor);
+    } else if (hasMemo) {
+      var memoCard = create("div", "memo-card");
+      memoCard.setAttribute("data-memo-card", item.id);
+      memoCard.append(create("span", "memo-card-label", "📝 내 메모"));
+      memoCard.append(create("span", "memo-card-text", ann.memo));
+      body.append(memoCard);
+    }
+
     row.append(body);
     wrap.append(row);
     return wrap;
@@ -1043,8 +1654,8 @@
     }
   }
 
-  function updateChatStatus() {
-    var items = state.feedItems;
+  function updateChatStatus(items) {
+    if (!items) items = visibleRoomItems();
     var pending = items.filter(function (it) {
       return it.status === "pending";
     });
@@ -1074,12 +1685,10 @@
     $("chat-status").textContent = text + " · 28초마다 동기화";
   }
 
-  function renderChat() {
-    var container = $("chat-messages");
-    var wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
-    var firstRender = !container.dataset.rendered;
-
-    var items = state.feedItems.slice();
+  function visibleRoomItems() {
+    var items = state.feedItems.filter(function (item) {
+      return (item.room_id || "general") === state.currentRoomId;
+    });
     if (state.clearedId) {
       var clearedIndex = -1;
       for (var i = 0; i < items.length; i += 1) {
@@ -1094,13 +1703,58 @@
         updateClearButton();
       }
     }
+    return items;
+  }
+
+  function annotatedBubbleCount(items) {
+    var count = 0;
+    (items || []).forEach(function (item) {
+      if (item.status === "done" && item.reply && hasAnnotation(item.id)) count += 1;
+    });
+    return count;
+  }
+
+  function updateFocusButton(count) {
+    var button = $("focus-toggle");
+    if (!button) return;
+    var n = typeof count === "number" ? count : annotatedBubbleCount(visibleRoomItems());
+    button.setAttribute("aria-pressed", state.focusOnly ? "true" : "false");
+    var badge = $("focus-count");
+    if (badge) badge.textContent = String(n);
+  }
+
+  function renderChat() {
+    var container = $("chat-messages");
+    if (!container) return;
+    var wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+    var firstRender = !container.dataset.rendered;
+
+    var roomItems = visibleRoomItems();
+    var annotatedCount = annotatedBubbleCount(roomItems);
+    var items = roomItems;
+    if (state.focusOnly) {
+      items = roomItems.filter(function (item) {
+        return item.status === "done" && Boolean(item.reply) && hasAnnotation(item.id);
+      });
+    }
 
     container.textContent = "";
+    state.memoTextarea = null;
+    state.memoCounter = null;
     container.hidden = items.length === 0;
-    $("chat-empty").hidden = items.length > 0;
+    var empty = $("chat-empty");
+    if (empty) {
+      empty.hidden = items.length > 0;
+      if (state.focusOnly) empty.textContent = "🖍️ 모아 보기에 표시할 하이라이트·메모가 없어요.";
+      else empty.textContent = "아직 대화가 없어요. 아래에서 첫 질문이나 회의를 시작해 보세요.";
+    }
 
     for (var j = 0; j < items.length; j += 1) {
       var item = items[j];
+      if (state.focusOnly) {
+        container.append(renderAgentBubble(item)); // 모아 보기: 하이라이트·메모가 달린 AI 말풍선만
+        continue;
+      }
       if (item.meeting_id) {
         var firstTurn = Number(item.turn_index) === 1;
         if (firstTurn) {
@@ -1117,12 +1771,143 @@
       }
     }
 
-    updateChatStatus();
+    updateFocusButton(annotatedCount);
+    updateChatStatus(roomItems);
     updateClearButton();
     container.dataset.rendered = "1";
     if (items.length && (wasNearBottom || firstRender)) {
       container.scrollTop = container.scrollHeight;
     }
+    if (state.memoEditing && state.memoTextarea && state.memoTextarea.focus) {
+      try {
+        state.memoTextarea.focus();
+      } catch (err) {
+        /* ignore */
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------ 모아 보기 · 마크다운 복사 */
+
+  function annotationTagLabel(tag) {
+    for (var i = 0; i < ANNOTATION_TAGS.length; i += 1) {
+      if (ANNOTATION_TAGS[i].key === tag) return ANNOTATION_TAGS[i].label;
+    }
+    return "";
+  }
+
+  function currentRoom() {
+    for (var i = 0; i < state.rooms.length; i += 1) {
+      if (state.rooms[i].id === state.currentRoomId) return state.rooms[i];
+    }
+    return { id: "general", name: "기본 방" };
+  }
+
+  function buildMarkdown() {
+    var room = currentRoom();
+    var roomItems = visibleRoomItems();
+    var lines = [];
+    lines.push("# 🏢 AI 비서실 · " + room.name + (state.focusOnly ? " (모아 보기)" : ""));
+    lines.push("");
+    lines.push("_내보낸 시각: " + formatDateTime(new Date().toISOString()) + "_");
+    lines.push("");
+    var count = 0;
+    for (var i = 0; i < roomItems.length; i += 1) {
+      var item = roomItems[i];
+      var ann = annotationFor(item.id);
+      var hasReply = item.status === "done" && Boolean(item.reply);
+      if (state.focusOnly && !(hasReply && ann)) continue;
+      var agent = agentFor(item.source);
+      var isFirstTurn = !item.meeting_id || Number(item.turn_index || 1) === 1;
+      var question = "";
+      if (isFirstTurn) {
+        question = item.meeting_id
+          ? stripMeetingHeader(item.topic || item.message || "")
+          : stripMeetingHeader(item.message || "");
+      }
+      if (question && !(item.meeting_id && Number(item.turn_index || 1) !== 1)) {
+        lines.push("## 🙋 나");
+        lines.push("");
+        lines.push(question);
+        lines.push("");
+      }
+      if (hasReply) {
+        var heading = "### " + agent.avatar + " " + agent.name;
+        if (item.meeting_id) heading += " (회의 " + item.turn_index + "/" + item.max_turns + ")";
+        heading += " · " + formatDateTime(item.replied_at || item.created_at);
+        lines.push(heading);
+        lines.push("");
+        if (ann && ann.highlighted) {
+          var tagText = annotationTagLabel(ann.tag);
+          lines.push("🖍️ **하이라이트**" + (tagText ? " · " + tagText : ""));
+          lines.push("");
+        } else if (ann && ann.tag) {
+          lines.push("🏷️ " + annotationTagLabel(ann.tag));
+          lines.push("");
+        }
+        lines.push(item.reply || "");
+        lines.push("");
+        if (ann && ann.memo) {
+          lines.push("> 📝 **메모:** " + String(ann.memo).replace(/\n/g, "\n> "));
+          lines.push("");
+        }
+      } else {
+        lines.push("### " + agent.avatar + " " + agent.name + " · ⏳ 대기 중");
+        lines.push("");
+      }
+      count += 1;
+    }
+    if (!count) {
+      lines.push(state.focusOnly ? "_모아 보기에 표시할 하이라이트·메모가 없어요._" : "_대화가 없어요._");
+      lines.push("");
+    }
+    return lines.join("\n").replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "") + "\n";
+  }
+
+  function openMdModal(markdown) {
+    var modal = $("md-modal");
+    var output = $("md-output");
+    if (output) {
+      output.value = markdown;
+      try {
+        output.focus();
+        if (output.select) output.select();
+      } catch (err) {
+        /* ignore */
+      }
+    }
+    if (modal) modal.hidden = false;
+  }
+
+  function closeMdModal() {
+    var modal = $("md-modal");
+    if (modal) modal.hidden = true;
+  }
+
+  async function copyMarkdown() {
+    var markdown = buildMarkdown();
+    var copied = false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(markdown);
+        copied = true;
+      }
+    } catch (err) {
+      copied = false;
+    }
+    if (copied) {
+      var button = $("md-copy");
+      if (button) {
+        button.textContent = "✓ 복사됨";
+        if (typeof setTimeout === "function") {
+          setTimeout(function () {
+            if (button.textContent === "✓ 복사됨") button.textContent = "📋 MD 복사";
+          }, 1800);
+        }
+      }
+      return;
+    }
+    openMdModal(markdown);
   }
 
   function updateClearButton() {
@@ -1131,7 +1916,7 @@
     button.textContent = active ? "↩️ 되돌리기" : "🧹 정리";
     button.setAttribute("aria-pressed", active ? "true" : "false");
     $("clear-note").hidden = !active;
-    button.disabled = !active && state.feedItems.length === 0;
+    button.disabled = !active && visibleRoomItems().length === 0;
   }
 
   function toggleClear() {
@@ -1139,7 +1924,8 @@
     if (state.clearedId) {
       state.clearedId = null;
     } else {
-      var last = state.feedItems.length ? state.feedItems[state.feedItems.length - 1] : null;
+      var roomItems = visibleRoomItems();
+      var last = roomItems.length ? roomItems[roomItems.length - 1] : null;
       if (!last) return;
       state.clearedId = last.id;
     }
@@ -1287,7 +2073,10 @@
       if (!document.hidden) syncOfficeReplies(); // 25초 폴링
     }, OFFICE_POLL_MS);
     state.timers.chat = setInterval(function () {
-      if (!document.hidden) loadFeed(); // 28초마다 피드 동기화
+      if (!document.hidden) {
+        loadFeed(); // 28초마다 피드 동기화
+        if (state.tab === "chat") loadAnnotations(); // 하이라이트·메모 서버 동기화
+      }
     }, CHAT_POLL_MS);
   }
 
@@ -1363,6 +2152,33 @@
 
     $("clear-toggle").addEventListener("click", toggleClear);
 
+    $("focus-toggle").addEventListener("click", toggleFocusOnly);
+    $("md-copy").addEventListener("click", copyMarkdown);
+    $("md-close").addEventListener("click", closeMdModal);
+    var mdModal = $("md-modal");
+    if (mdModal) {
+      mdModal.addEventListener("click", function (event) {
+        if (event && event.target === mdModal) closeMdModal();
+      });
+    }
+
+    $("room-create").addEventListener("click", createRoomFromModal);
+    $("room-cancel").addEventListener("click", closeRoomModal);
+    $("room-name-input").addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        createRoomFromModal();
+      } else if (event.key === "Escape") {
+        closeRoomModal();
+      }
+    });
+    var roomModal = $("room-modal");
+    if (roomModal) {
+      roomModal.addEventListener("click", function (event) {
+        if (event && event.target === roomModal) closeRoomModal();
+      });
+    }
+
     $("prompt-input").addEventListener("input", function () {
       updatePromptCount();
       updatePromptButtons();
@@ -1373,8 +2189,10 @@
 
     document.addEventListener("visibilitychange", function () {
       if (document.hidden || !state.session) return;
-      if (state.tab === "chat") loadFeed();
-      else if (state.tab === "office") syncOfficeReplies();
+      if (state.tab === "chat") {
+        loadFeed();
+        loadAnnotations();
+      } else if (state.tab === "office") syncOfficeReplies();
     });
   }
 
@@ -1386,12 +2204,15 @@
     // 방법 A(0원): 마지막으로 서버에서 받아 캐시해 둔 피드를 먼저 불러와 그린다.
     // (서버 피드가 비어 있어도 대화가 화면에서 사라지지 않는다. 로그아웃/401이면 위에서 캐시가 지워져 있다.)
     state.feedItems = loadFeedCache();
+    state.annotations = loadAnnotationsCache();
+    state.currentRoomId = loadCurrentRoomId();
     state.clearedId = null;
     updateComposerUI();
     updateOfficePlaceholder();
     updateClearButton();
     updatePromptCount();
     updatePromptButtons();
+    renderRoomBar();
     renderOfficeList();
     renderChat();
 

@@ -75,9 +75,17 @@
 
         <!-- 탭 2: 에이전트 채팅방 -->
         <section id="panel-chat" class="panel" role="tabpanel" aria-labelledby="tab-chat" hidden>
+          <div class="room-bar-wrap">
+            <div id="room-bar" class="room-bar" role="tablist" aria-label="회의방 선택"></div>
+          </div>
+          <p id="room-error" class="error-text" role="alert"></p>
           <div class="chat-toolbar">
             <div id="chat-status" class="chat-status" role="status">불러오는 중…</div>
-            <button id="clear-toggle" class="ghost-button small" type="button" aria-pressed="false">🧹 정리</button>
+            <div class="chat-toolbar-actions">
+              <button id="focus-toggle" class="ghost-button small" type="button" aria-pressed="false">🖍️ 모아 보기 <span id="focus-count" class="count-badge">0</span></button>
+              <button id="md-copy" class="ghost-button small" type="button">📋 MD 복사</button>
+              <button id="clear-toggle" class="ghost-button small" type="button" aria-pressed="false">🧹 정리</button>
+            </div>
           </div>
           <p id="clear-note" class="clear-note" hidden>화면 표시만 정리돼요. 서버 기록은 지워지지 않아요.</p>
 
@@ -136,6 +144,32 @@
           </div>
         </section>
       </main>
+
+      <!-- 새 방 이름 입력 모달 -->
+      <div id="room-modal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="room-modal-title">
+          <h3 id="room-modal-title">새 회의방</h3>
+          <label class="field-label" for="room-name-input">방 이름 (1~30자)</label>
+          <input id="room-name-input" class="text-input" type="text" maxlength="30" autocomplete="off" placeholder="예: 블로그·청약" />
+          <p id="room-modal-error" class="error-text" role="alert"></p>
+          <div class="modal-actions">
+            <button id="room-cancel" class="ghost-button" type="button">취소</button>
+            <button id="room-create" class="primary-button" type="button">만들기</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 마크다운 복사 폴백 모달 -->
+      <div id="md-modal" class="modal-backdrop" hidden>
+        <div class="modal-card modal-card--wide" role="dialog" aria-modal="true" aria-labelledby="md-modal-title">
+          <h3 id="md-modal-title">마크다운으로 복사</h3>
+          <p class="prompt-note">클립보드에 바로 복사하지 못했어요. 아래 내용을 길게 눌러 전체 선택한 뒤 복사해 주세요.</p>
+          <textarea id="md-output" class="text-input" rows="10" readonly aria-label="마크다운 결과"></textarea>
+          <div class="modal-actions">
+            <button id="md-close" class="primary-button" type="button">닫기</button>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 </body>
