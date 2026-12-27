@@ -1,0 +1,840 @@
+/* AI 비서실 대시보드 스타일 — 390px 모바일 폭까지 overflow-x 없이 반응형 */
+:root {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --ink: #1c1f26;
+  --muted: #6b7280;
+  --line: #e3e7ee;
+  --yellow: #FEE500;
+  --yellow-ink: #191600;
+  --yellow-strong: #d9c200;
+  --mint: #c7f5e4;
+  --mint-ink: #0f3d2e;
+  --mint-strong: #22a67e;
+  --purple: #e4dcff;
+  --purple-ink: #2d1f5e;
+  --purple-strong: #7c5cd6;
+  --sky: #bfe3ff;
+  --sky-ink: #0b3a5c;
+  --sky-strong: #2b8fe0;
+  --primary: #1c1f26;
+  --primary-ink: #ffffff;
+  --danger: #c0392b;
+  --radius: 16px;
+}
+
+* {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  overflow-x: hidden;
+}
+
+body {
+  font-family: "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", "Malgun Gothic", system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  line-height: 1.45;
+  -webkit-text-size-adjust: 100%;
+}
+
+button,
+textarea,
+input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--yellow-strong);
+  outline-offset: 2px;
+}
+
+.app-root {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+/* ------------------------------------------------------------ 로그인 화면 */
+.login-view {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 16px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 380px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  padding: 28px 22px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  box-shadow: 0 10px 30px rgba(16, 24, 40, 0.08);
+}
+
+.brand-mark {
+  width: 64px;
+  height: 64px;
+  border-radius: 20px;
+  background: var(--yellow);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 32px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.brand-mark.small {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  font-size: 16px;
+}
+
+.login-card h1 {
+  margin: 4px 0 0;
+  font-size: 22px;
+  letter-spacing: -0.01em;
+}
+
+.login-sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.google-btn {
+  min-height: 44px;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin-top: 6px;
+  overflow: hidden;
+}
+
+.login-status {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+  min-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.login-status.error {
+  color: var(--danger);
+}
+
+.setup-notice {
+  width: 100%;
+  background: #fff8cc;
+  border: 1px solid #f0d900;
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 12px;
+  text-align: left;
+  color: #4a3f00;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------ 앱 화면 */
+.app-view {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 0 12px 20px;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 2px 10px;
+}
+
+.topbar-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 800;
+  font-size: 18px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.user-email {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.ghost-button {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.ghost-button.small {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.ghost-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ghost-button[aria-pressed="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  background: #e9ecf2;
+  padding: 4px;
+  border-radius: 14px;
+  margin-bottom: 12px;
+  width: 100%;
+}
+
+.tab {
+  flex: 1 1 0;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 10px 6px;
+  border-radius: 10px;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tab.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.12);
+}
+
+.panels {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------ 공통 카드/입력 */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 16px;
+}
+
+.card-hint {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+  margin-left: 6px;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pill {
+  border: 1px solid var(--line);
+  background: #f7f8fa;
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pill[aria-pressed="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
+
+.pill.small {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.text-input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 16px;
+  line-height: 1.4;
+  resize: vertical;
+  background: #fff;
+  color: var(--ink);
+  min-height: 44px;
+  display: block;
+}
+
+.text-input::placeholder {
+  color: #9aa3b2;
+}
+
+.send-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.send-hint {
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.primary-button {
+  border: 0;
+  background: var(--primary);
+  color: var(--primary-ink);
+  border-radius: 12px;
+  padding: 10px 18px;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.primary-button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.error-text {
+  color: var(--danger);
+  font-size: 13px;
+  margin: 0;
+}
+
+.error-text:empty {
+  display: none;
+}
+
+.empty-text {
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+  padding: 16px 8px;
+  margin: 0;
+}
+
+/* ------------------------------------------------------------ 탭 1: 비서실 지시 */
+.section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 2px 2px 0;
+}
+
+.section-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.section-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.office-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.office-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.office-q-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.target-chip {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.target-chip--pickle {
+  background: var(--mint);
+  color: var(--mint-ink);
+}
+
+.target-chip--muse {
+  background: var(--purple);
+  color: var(--purple-ink);
+}
+
+.target-chip--gemini {
+  background: var(--sky);
+  color: var(--sky-ink);
+}
+
+.office-q-text {
+  margin: 0;
+  font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.office-answer {
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.answer-meta {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* ------------------------------------------------------------ 탭 2: 에이전트 채팅방 */
+.chat-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-status {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 6px 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.clear-note {
+  margin: -4px 2px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.chat-messages {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 220px;
+  max-height: 56vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  width: 100%;
+}
+
+.msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.msg--me {
+  align-items: flex-end;
+}
+
+.msg--agent {
+  align-items: flex-start;
+}
+
+.msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.msg-name {
+  font-weight: 700;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.turn-badge {
+  background: #fff7c2;
+  border: 1px solid #ecd900;
+  color: #5a4b00;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-weight: 700;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.msg-time {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.msg--me .msg-row {
+  flex-direction: row-reverse;
+}
+
+.msg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: calc(100% - 42px);
+}
+
+.avatar {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  line-height: 1;
+  border: 2px solid transparent;
+  background: #f1f3f7;
+}
+
+.avatar--me {
+  background: var(--yellow);
+  border-color: var(--yellow-strong);
+}
+
+.avatar--pickle {
+  background: var(--mint);
+  border-color: var(--mint-strong);
+}
+
+.avatar--muse {
+  background: var(--purple);
+  border-color: var(--purple-strong);
+}
+
+.avatar--gemini {
+  background: var(--sky);
+  border-color: var(--sky-strong);
+}
+
+.bubble {
+  border-radius: 16px;
+  padding: 9px 12px;
+  font-size: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.msg--me .bubble {
+  border-bottom-right-radius: 4px;
+  max-width: calc(100vw - 110px);
+}
+
+.msg--agent .bubble {
+  border-bottom-left-radius: 4px;
+}
+
+.bubble--me {
+  background: var(--yellow);
+  color: var(--yellow-ink);
+}
+
+.bubble--pickle {
+  background: var(--mint);
+  color: var(--mint-ink);
+}
+
+.bubble--muse {
+  background: var(--purple);
+  color: var(--purple-ink);
+}
+
+.bubble--gemini {
+  background: var(--sky);
+  color: var(--sky-ink);
+}
+
+.relay-badge {
+  align-self: center;
+  max-width: 100%;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #4b5563;
+  background: #eef1f6;
+  border: 1px dashed #cbd5e1;
+  border-radius: 999px;
+  padding: 5px 12px;
+  overflow-wrap: anywhere;
+}
+
+.pending-line {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 0 4px;
+}
+
+.pending-line--right {
+  text-align: right;
+}
+
+.pending-line--center {
+  text-align: center;
+}
+
+.pending-line--error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.retry-button {
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* ------------------------------------------------------------ 입력 영역 */
+.chat-composer {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.composer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.segmented {
+  display: inline-flex;
+  background: #e9ecf2;
+  border-radius: 999px;
+  padding: 3px;
+  flex: 0 0 auto;
+}
+
+.segment {
+  border: 0;
+  background: transparent;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.segment.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.12);
+}
+
+.composer-guide {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.composer-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  width: 100%;
+}
+
+.composer-row .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------ 모바일 (390px) */
+@media (max-width: 480px) {
+  .app-view {
+    padding: 0 8px 16px;
+  }
+
+  .card,
+  .chat-composer {
+    padding: 12px;
+  }
+
+  .chat-messages {
+    padding: 10px 8px;
+    max-height: 52vh;
+  }
+
+  .avatar {
+    width: 30px;
+    height: 30px;
+    flex-basis: 30px;
+    font-size: 16px;
+  }
+
+  .msg-body {
+    max-width: calc(100% - 38px);
+  }
+
+  .msg--me .bubble {
+    max-width: calc(100vw - 92px);
+  }
+
+  .tab {
+    font-size: 13px;
+    padding: 9px 4px;
+  }
+
+  .user-email {
+    max-width: 32vw;
+    font-size: 11px;
+  }
+
+  .composer-row .primary-button {
+    padding: 10px 12px;
+  }
+
+  .send-hint {
+    font-size: 11px;
+  }
+}

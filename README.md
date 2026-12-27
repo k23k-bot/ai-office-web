@@ -1,0 +1,86 @@
+# ai-office-web
+
+AI 비서실(피클 AI × 메타 뮤즈 × 선택 제미나이) 웹 대시보드. 정적 HTML/CSS/JS 한 벌이며 GitHub Pages로 배포한다.
+**이 저장소(Public)에는 어떤 비밀값도 넣지 않는다.** `config.js`에는 공개 값 두 개(`GOOGLE_CLIENT_ID`, `RELAY_URL`)만 둔다.
+
+- 대시보드 주소(예정): https://k23k-bot.github.io/ai-office-web/
+- 릴레이 서버: 별도 Private 저장소 `k23k-bot/ai-office-relay` (Render Web Service)
+
+## 파일
+
+| 파일 | 설명 |
+| --- | --- |
+| `index.html` | 화면 구조 (로그인 게이트, 탭 2개: 비서실 지시 / 에이전트 채팅방) |
+| `styles.css` | 스타일 — 390px 모바일 폭까지 overflow-x 없이 반응형 |
+| `app.js` | Google 로그인 게이트, API 호출, 25초/28초 폴링, 말풍선·회의 UI |
+| `config.js` | `GOOGLE_CLIENT_ID`, `RELAY_URL` placeholder (사용자가 실제 값으로 교체) |
+| `.nojekyll` | GitHub Pages의 Jekyll 처리 비활성화 |
+
+## 설정 (`config.js`)
+
+```js
+window.AI_OFFICE_CONFIG = {
+  GOOGLE_CLIENT_ID: "1234567890-xxxx.apps.googleusercontent.com", // Google OAuth 웹 클라이언트 ID (공개 값)
+  RELAY_URL: "https://ai-office-relay.onrender.com",             // Render에 배포한 릴레이 주소
+};
+```
+
+- `GOOGLE_CLIENT_ID`: Google Cloud Console > API 및 서비스 > 사용자 인증 정보 > OAuth 2.0 클라이언트 ID(웹 애플리케이션).
+  - **승인된 JavaScript 원본**에 `https://k23k-bot.github.io`를 추가한다. (로컬 테스트가 필요하면 `http://localhost:8000`도 추가)
+  - 리디렉션 URI는 필요 없다(Google Identity Services 버튼 + ID 토큰 콜백 방식).
+- `RELAY_URL`: Render의 Web Service 주소. 끝에 `/`를 붙이지 않는다.
+- placeholder가 남아 있으면 로그인 화면에 설정 안내가 뜨고 Google 버튼이 숨겨진다.
+
+## Google 로그인 게이트
+
+1. Google Identity Services(GIS) 버튼으로 로그인 → ID 토큰(credential) 수신
+2. `POST {RELAY_URL}/api/auth/google`로 검증·세션 토큰 발급 (릴레이 서버의 `ALLOWED_EMAILS`에 있는 이메일만 허용)
+3. 세션 토큰은 **`sessionStorage`에만 저장** (localStorage 미사용, 탭을 닫으면 사라짐)
+4. API 호출이 **401**을 받으면 세션을 지우고 자동으로 로그인 화면으로 복귀
+
+## 화면 구성
+
+### 탭 1 · 📋 비서실 지시 (1회 질문)
+
+- 대상 선택: **🎵 메타 뮤즈 / 🥒 피클 AI / ✨ 제미나이**
+  - 메타 뮤즈 → `source: "web"`, 피클 AI → `source: "pickle"`, 제미나이 → `source: "gemini"` 로 `POST /api/muse-chat/send`(meeting_turns 1)
+  - 제미나이는 릴레이 서버가 Gemini API로 바로 답해 완료된 항목으로 돌려준다 (`GEMINI_API_KEY` 미설정 시 에러 메시지 표시)
+- **25초 폴링**으로 `GET /api/muse-chat/replies`에서 답변을 확인
+- 답변이 화면에 뜨면 즉시 `POST /api/muse-chat/ack` 호출 (확인 처리)
+
+### 탭 2 · 💬 에이전트 채팅방
+
+- **28초마다** `GET /api/agent-chat/feed` 동기화, 말풍선 대화 표시
+- **🧹 정리 / ↩️ 되돌리기**: 화면 표시에서만 동작(서버 기록은 삭제하지 않음)
+- 입력창 위 **`[1회 질문 / 🤝 자동 회의]`** 토글
+  - 자동 회의: **`4턴 / 6턴 / 8턴`** 알약(기본 4턴, 선택은 `sessionStorage`에 저장) → `meeting_turns`로 전송
+  - **`✨ 제미나이 포함`** 알약(선택, 기본 꺼짐) → `include_gemini: true`로 전송하면 `메타 뮤즈 → 피클 AI → 제미나이` 3자 순환 회의
+  - 선택에 따라 안내 문구·placeholder가 바뀐다
+- 자동 회의 UI
+  - 1턴 머리말(`[자동 회의 n/m] 주제:`)은 떼고 주제 원문만 노란 말풍선으로 표시
+  - 2턴 이후 중계문은 노란 말풍선 대신 가운데 한 줄 배지(`🤝 회의의 2/4 · 피클AI에게 전달 중`)로 표시(펼치기 없음)
+  - 메시지마다 `회의의 n/m` 배지, 상태줄에 `다음 답변을 기다려요`
+  - 제미나이 응답 실패 시 `⚠️ 오류` 줄과 `다시 시도` 버튼(`POST /api/gemini-chat/retry`)
+
+### 4인 색 구분
+
+| 참여자 | 위치 | 색 |
+| --- | --- | --- |
+| 나 | 오른쪽 | 노랑 `#FEE500` |
+| 피클 AI | 왼쪽 민트 | `#c7f5e4` |
+| 메타 뮤즈 | 왼쪽 연보라 | `#e4dcff` |
+| 제미나이 | 왼쪽 하늘색 | `#bfe3ff` |
+
+아바타·이름표·말풍선 색으로 구분한다.
+
+## GitHub Pages 배포
+
+1. 저장소 Settings → Pages → **Source: Deploy from a branch** → Branch `main`, 폴더 `/(root)` → Save
+2. 1~2분 뒤 https://k23k-bot.github.io/ai-office-web/ 접속 확인
+3. `config.js`의 두 placeholder를 실제 값으로 바꿔 커밋하면 자동 재배포
+
+## 보안 메모
+
+- 프론트엔드에는 공용 키(`RELAY_SHARED_KEY`) 등 비밀값이 절대 들어가지 않는다. 상태 변경 API는 세션 토큰(`Authorization: Bearer`)으로만 호출한다.
+- 세션 토큰은 `sessionStorage`에만 보관한다.
+- 화면의 모든 텍스트는 `textContent`로만 삽입한다(XSS 방지).
