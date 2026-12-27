@@ -1,6 +1,7 @@
 /* AI 비서실 대시보드 (정적 웹앱)
  * - 비밀값 없음: config.js의 공개 값(GOOGLE_CLIENT_ID, RELAY_URL)만 사용한다.
- * - 세션 토큰은 sessionStorage에만 저장한다. (localStorage 사용 안 함)
+ * - 세션 토큰은 localStorage에 저장한다. (서버가 발급한 만료시각까지 최대 30일 유지, 로그아웃/401 시 삭제)
+ * - 예전 버전이 sessionStorage에 남긴 세션은 첫 로드 때 1회 localStorage로 옮긴다.
  * - API 호출이 401이면 자동 로그아웃 화면으로 복귀한다.
  */
 (function () {
@@ -11,6 +12,7 @@
   var RELAY_URL = String(CONFIG.RELAY_URL || "").trim().replace(/\/+$/, "");
 
   var SESSION_KEY = "aiOffice.session";
+  var SESSION_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 서버가 expires_in을 안 주면 30일로 간주
   var QUESTIONS_KEY = "aiOffice.officeQuestions";
   var TURNS_KEY = "aiOffice.meetingTurns";
   var INCLUDE_GEMINI_KEY = "aiOffice.includeGemini"; // 예전 토글 시절 키(마이그레이션용)
@@ -75,13 +77,45 @@
     return !looksLikePlaceholder(GOOGLE_CLIENT_ID) && !looksLikePlaceholder(RELAY_URL);
   }
 
+  function readSessionRaw() {
+    var raw = null;
+    try {
+      raw = localStorage.getItem(SESSION_KEY);
+    } catch (err) {
+      raw = null;
+    }
+    if (raw) return raw;
+    // 예전 버전은 sessionStorage에 세션을 저장했다. 남아 있으면 1회 localStorage로 옮긴다.
+    try {
+      var legacy = sessionStorage.getItem(SESSION_KEY);
+      if (legacy) {
+        raw = legacy;
+        try {
+          localStorage.setItem(SESSION_KEY, legacy);
+          sessionStorage.removeItem(SESSION_KEY);
+        } catch (err) {
+          /* localStorage에 저장하지 못하면 현재 탭 메모리 세션으로만 동작 */
+        }
+      }
+    } catch (err) {
+      /* ignore */
+    }
+    return raw;
+  }
+
   function loadSession() {
     try {
-      var raw = sessionStorage.getItem(SESSION_KEY);
+      var raw = readSessionRaw();
       if (!raw) return null;
       var parsed = JSON.parse(raw);
-      if (!parsed || !parsed.token || !parsed.expiresAt) return null;
-      if (Number(parsed.expiresAt) <= Date.now()) return null;
+      if (!parsed || !parsed.token || !parsed.expiresAt) {
+        clearSession();
+        return null;
+      }
+      if (Number(parsed.expiresAt) <= Date.now()) {
+        clearSession();
+        return null;
+      }
       return parsed;
     } catch (err) {
       return null;
@@ -90,13 +124,19 @@
 
   function saveSession(session) {
     try {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
     } catch (err) {
       /* 저장 실패해도 현재 탭 메모리 세션으로 동작 */
     }
   }
 
   function clearSession() {
+    // localStorage의 세션을 지우고, 예전 버전이 남긴 sessionStorage 키도 함께 지운다.
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch (err) {
+      /* ignore */
+    }
     try {
       sessionStorage.removeItem(SESSION_KEY);
     } catch (err) {
@@ -339,7 +379,7 @@
     try {
       var data = await api("/api/auth/google", { method: "POST", body: { id_token: idToken }, auth: false });
       var expiresAt = data.expires_at ? Date.parse(data.expires_at) : NaN;
-      if (!Number.isFinite(expiresAt)) expiresAt = Date.now() + (Number(data.expires_in) || 86400) * 1000;
+      if (!Number.isFinite(expiresAt)) expiresAt = Date.now() + (Number(data.expires_in) || SESSION_FALLBACK_TTL_MS / 1000) * 1000;
       var session = { token: data.session_token, email: data.email || "", expiresAt: expiresAt };
       saveSession(session);
       setLoginStatus("", "");

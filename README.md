@@ -35,7 +35,7 @@ window.AI_OFFICE_CONFIG = {
 
 1. Google Identity Services(GIS) 버튼으로 로그인 → ID 토큰(credential) 수신
 2. `POST {RELAY_URL}/api/auth/google`로 검증·세션 토큰 발급 (릴레이 서버의 `ALLOWED_EMAILS`에 있는 이메일만 허용)
-3. 세션 토큰은 **`sessionStorage`에만 저장** (localStorage 미사용, 탭을 닫으면 사라짐)
+3. 세션 토큰은 **`localStorage`에 저장** (최대 30일 유지 — 탭/앱을 닫았다 열어도 로그인 유지, 로그아웃·401 만료 시 삭제). 예전 `sessionStorage`에 남은 세션은 첫 로드 때 1회 `localStorage`로 옮기고 옛 키를 지운다
 4. API 호출이 **401**을 받으면 세션을 지우고 자동으로 로그인 화면으로 복귀
 
 ## 화면 구성
@@ -89,5 +89,5 @@ window.AI_OFFICE_CONFIG = {
 ## 보안 메모
 
 - 프론트엔드에는 공용 키(`RELAY_SHARED_KEY`) 등 비밀값이 절대 들어가지 않는다. 상태 변경 API는 세션 토큰(`Authorization: Bearer`)으로만 호출한다.
-- 세션 토큰은 `sessionStorage`에만 보관한다.
+- 세션 토큰은 `localStorage`에 보관한다(서버 세션 TTL 최대 30일, 로그아웃·401 시 `localStorage`와 `sessionStorage`의 세션 키 모두 삭제).
 - 화면의 모든 텍스트는 `textContent`로만 삽입한다(XSS 방지).
