@@ -3,6 +3,8 @@
  * - 세션 토큰은 localStorage에 저장한다. (서버가 발급한 만료시각까지 최대 30일 유지, 로그아웃/401 시 삭제)
  * - 예전 버전이 sessionStorage에 남긴 세션은 첫 로드 때 1회 localStorage로 옮긴다.
  * - API 호출이 401이면 자동 로그아웃 화면으로 복귀한다.
+ * - 방법 A(추가 비용 0원): /api/agent-chat/feed 응답을 localStorage(FEED_CACHE_KEY)에 id 기준으로 병합·캐시한다.
+ *   서버 재배포로 피드가 비어도 캐시된 대화가 화면에 그대로 유지된다.
  */
 (function () {
   "use strict";
@@ -13,6 +15,8 @@
 
   var SESSION_KEY = "aiOffice.session";
   var SESSION_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 서버가 expires_in을 안 주면 30일로 간주
+  var FEED_CACHE_KEY = "aiOffice.feedCache"; // localStorage: 피드 자동 캐시(방법 A · 0원)
+  var FEED_CACHE_LIMIT = 100; // 캐시·병합 후 최대 보관 건수(서버 피드 limit=100과 동일)
   var QUESTIONS_KEY = "aiOffice.officeQuestions";
   var TURNS_KEY = "aiOffice.meetingTurns";
   var INCLUDE_GEMINI_KEY = "aiOffice.includeGemini"; // 예전 토글 시절 키(마이그레이션용)
@@ -113,10 +117,12 @@
       var parsed = JSON.parse(raw);
       if (!parsed || !parsed.token || !parsed.expiresAt) {
         clearSession();
+        clearFeedCache(); // 세션이 깨졌으면 공용 PC 보안을 위해 피드 캐시도 함께 정리
         return null;
       }
       if (Number(parsed.expiresAt) <= Date.now()) {
         clearSession();
+        clearFeedCache(); // 로컬에서 만료된 세션도 401 만료와 똑같이 피드 캐시를 정리
         return null;
       }
       return parsed;
@@ -145,6 +151,74 @@
     } catch (err) {
       /* ignore */
     }
+  }
+
+  /* ------------------------------------------------------------ 피드 자동 캐시 (방법 A · 0원) */
+
+  function sortFeedItems(items) {
+    // created_at 오름차순(문자열 ISO-8601 UTC 비교). 값이 같으면 들어온 순서를 유지한다.
+    return items.slice().sort(function (a, b) {
+      var ac = String((a && a.created_at) || "");
+      var bc = String((b && b.created_at) || "");
+      if (ac < bc) return -1;
+      if (ac > bc) return 1;
+      return 0;
+    });
+  }
+
+  // id 기준 중복 제거 후 병합한다. 같은 id는 나중에 넘긴 쪽(서버 응답)이 이긴다.
+  // created_at 오름차순 정렬, 최대 FEED_CACHE_LIMIT건(최신 100건)만 남긴다.
+  function mergeFeedItems(baseItems, incomingItems) {
+    var indexById = {};
+    var merged = [];
+    function add(item) {
+      if (!item || typeof item.id !== "string" || !item.id) return;
+      if (Object.prototype.hasOwnProperty.call(indexById, item.id)) {
+        merged[indexById[item.id]] = item;
+        return;
+      }
+      indexById[item.id] = merged.length;
+      merged.push(item);
+    }
+    (baseItems || []).forEach(add);
+    (incomingItems || []).forEach(add);
+    merged = sortFeedItems(merged);
+    if (merged.length > FEED_CACHE_LIMIT) merged = merged.slice(merged.length - FEED_CACHE_LIMIT);
+    return merged;
+  }
+
+  function loadFeedCache() {
+    try {
+      var raw = localStorage.getItem(FEED_CACHE_KEY);
+      var parsed = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) return [];
+      var valid = parsed.filter(function (it) {
+        return it && typeof it.id === "string" && it.id;
+      });
+      return mergeFeedItems([], valid);
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function saveFeedCache(items) {
+    try {
+      localStorage.setItem(FEED_CACHE_KEY, JSON.stringify(items));
+    } catch (err) {
+      /* 저장 실패(용량 초과·프라이빗 모드)해도 화면 표시는 그대로 동작 */
+    }
+  }
+
+  function clearFeedCache() {
+    // 로그아웃·세션 만료(401·로컬 만료) 시 공용 PC 보안을 위해 캐시된 대화도 함께 지운다.
+    // (서버 기록을 지우는 것이 아니라 이 브라우저의 localStorage 캐시만 지운다.)
+    try {
+      localStorage.removeItem(FEED_CACHE_KEY);
+    } catch (err) {
+      /* ignore */
+    }
+    state.feedItems = [];
+    state.clearedId = null;
   }
 
   function saveOfficeQuestions() {
@@ -295,12 +369,15 @@
 
   function handleUnauthorized() {
     clearSession();
+    // 401 자동 만료 시에도 명시적 로그아웃과 똑같이 피드 캐시를 함께 정리한다(공용 PC 보안).
+    clearFeedCache();
     state.session = null;
     state.promptSettings = null;
     state.promptBusy = false;
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
+    renderChat(); // 지운 캐시가 화면(DOM)에 남지 않게 비운다
     setLoginStatus("로그인이 만료됐어요. 다시 로그인해 주세요.", "error");
     try {
       if (window.google && google.accounts && google.accounts.id) google.accounts.id.disableAutoSelect();
@@ -405,12 +482,15 @@
 
   function logout(message) {
     clearSession();
+    // 명시적 로그아웃: 공용 PC 보안을 위해 캐시된 피드(localStorage)도 함께 삭제한다.
+    clearFeedCache();
     state.session = null;
     state.promptSettings = null;
     state.promptBusy = false;
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
+    renderChat(); // 지운 캐시가 화면(DOM)에 남지 않게 비운다
     setLoginStatus(message || "", message ? "info" : "");
     try {
       if (window.google && google.accounts && google.accounts.id) google.accounts.id.disableAutoSelect();
@@ -781,10 +861,22 @@
     if (!state.session) return;
     try {
       var data = await api("/api/agent-chat/feed?limit=100");
-      state.feedItems = data && Array.isArray(data.items) ? data.items : [];
+      var serverItems = data && Array.isArray(data.items) ? data.items : [];
+      // 방법 A(0원): 서버 피드가 Render 재배포 등으로 비어 있거나 일시적으로 0건을 내려줘도
+      // localStorage 캐시(및 이미 표시 중인 대화)와 id 기준으로 병합해 캐시된 대화를 그대로 유지한다.
+      // 같은 id는 서버 응답이 우선(답변 도착·상태 갱신 반영), created_at 오름차순·최대 100건.
+      state.feedItems = mergeFeedItems(state.feedItems, serverItems);
+      saveFeedCache(state.feedItems);
       renderChat();
     } catch (err) {
-      if (err.status !== 401) $("chat-status").textContent = "⚠️ 피드를 불러오지 못했어요: " + err.message;
+      if (err.status !== 401) {
+        // 서버에 연결하지 못해도 캐시된 대화는 그대로 보여 준다.
+        if (!state.feedItems.length) {
+          state.feedItems = loadFeedCache();
+          renderChat();
+        }
+        $("chat-status").textContent = "⚠️ 피드를 불러오지 못했어요: " + err.message;
+      }
     }
   }
 
@@ -1290,6 +1382,11 @@
     bindControls();
     loadMeetingTurns();
     loadOfficeQuestions();
+    var session = loadSession();
+    // 방법 A(0원): 마지막으로 서버에서 받아 캐시해 둔 피드를 먼저 불러와 그린다.
+    // (서버 피드가 비어 있어도 대화가 화면에서 사라지지 않는다. 로그아웃/401이면 위에서 캐시가 지워져 있다.)
+    state.feedItems = loadFeedCache();
+    state.clearedId = null;
     updateComposerUI();
     updateOfficePlaceholder();
     updateClearButton();
@@ -1300,7 +1397,6 @@
 
     initGoogle();
 
-    var session = loadSession();
     if (session) {
       enterApp(session);
     } else {
