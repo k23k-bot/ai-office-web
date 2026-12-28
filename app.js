@@ -7,10 +7,12 @@
  *   서버 재배포로 피드가 비어도 캐시된 대화가 화면에 그대로 유지된다.
  * - 다중 회의방(/api/rooms): 상단 칩 바에서 방 전환·생성·삭제, 메시지는 현재 방의 room_id로 전송한다.
  * - 구간 하이라이트·메모(annotations, /api/annotations): AI 말풍선 안의 선택 구간(span)만 형광펜(<mark>)·태그·메모로 저장한다.
- *   상단 도구 모음의 🖍️ 하이라이트 / 📝 메모 1세트로 모드를 켜고(토글), 블록 선택 후 확정 바에서 적용/저장한다.
+ *   상단 도구 모음의 🖍️ 하이라이트 / 📝 메모 / ↗️ 선택 1세트로 모드를 켜고(토글, 한 번에 하나만), 블록 선택 후 확정 바에서 적용/저장한다.
  *   저장된 형광펜 클릭/탭 → 메모 보기·수정·태그 변경·삭제 팝업. 옛 말풍선 전체(legacy) annotation도 호환한다.
  *   localStorage(ANNOTATIONS_KEY) 캐시와 서버를 updated_at 최신 우선으로 병합하고, 로컬이 새로우면
  *   /api/admin/import-annotations로 서버에 되돌려 복원한다.
+ * - ↗️ 선택 → 새 방으로 복사(/api/rooms/branch): 선택 모드에서 말풍선·회의 묶음을 체크하고 새 방으로 복사한 뒤
+ *   그 방에서 이어 토론한다(원본 방·메시지·하이라이트·태그·메모는 그대로). 복사된 말풍선에는 `복사됨` 배지를 단다.
  */
 (function () {
   "use strict";
@@ -69,7 +71,10 @@
     annotationSeq: {}, // annotation_id -> number (늦게 도착한 응답이 최신 상태를 덮지 않게)
     annotationsLoaded: false,
     focusOnly: false, // 🖍️ 모아 보기 필터
-    annotMode: null, // null | "highlight" | "memo" (상단 1세트 토글, ESC/취소로도 해제)
+    annotMode: null, // null | "highlight" | "memo" | "select" (상단 1세트 토글, ESC/취소로도 해제)
+    selectIds: [], // ↗️ 선택 모드: 새 방으로 복사할 item_id 목록
+    branchBusy: false, // 새 방으로 복사 요청 진행 중
+    toastTimer: null, // 채팅방 안내 토스트 타이머
     pendingSelection: null, // { itemId, start, end, quote, text, tag, memo } — 블록 선택 후 확정 대기
     annotHintOverride: "", // 상단 안내 줄에 잠깐 띄우는 메시지(겹침 처리 등)
     memoError: "", // 메모 모드 확정 바 오류
@@ -1588,28 +1593,33 @@
   /* ---- 모드 토글 · 확정 바 ---- */
 
   function setAnnotMode(mode) {
-    var next = mode === "highlight" || mode === "memo" ? mode : null;
+    var next = mode === "highlight" || mode === "memo" || mode === "select" ? mode : null;
     if (state.annotMode === next) next = null; // 다시 누르면 해제
+    var leavingSelect = state.annotMode === "select" && next !== "select";
     state.annotMode = next;
     state.pendingSelection = null;
     state.annotHintOverride = "";
     state.memoError = "";
+    if (leavingSelect) state.selectIds = [];
     var memoInput = $("memo-input");
     if (memoInput) {
       memoInput.value = "";
       memoInput.removeAttribute("data-pending-key");
     }
-    if (!next) clearNativeSelection();
+    if (!next || next === "select") clearNativeSelection();
     updateAnnotToolbar();
     updateAnnotBars();
+    renderChat(); // 선택 모드 체크박스·회의 묶음 버튼 표시 갱신
   }
 
   function updateAnnotToolbar() {
     var hl = $("mode-highlight");
     var memo = $("mode-memo");
+    var sel = $("mode-select");
     var hint = $("annot-hint");
     var hlOn = state.annotMode === "highlight";
     var memoOn = state.annotMode === "memo";
+    var selOn = state.annotMode === "select";
     if (hl) {
       hl.setAttribute("aria-pressed", hlOn ? "true" : "false");
       hl.classList.toggle("is-active", hlOn);
@@ -1618,12 +1628,17 @@
       memo.setAttribute("aria-pressed", memoOn ? "true" : "false");
       memo.classList.toggle("is-active", memoOn);
     }
+    if (sel) {
+      sel.setAttribute("aria-pressed", selOn ? "true" : "false");
+      sel.classList.toggle("is-active", selOn);
+    }
     if (hint) {
       var text = state.annotHintOverride;
       if (!text) {
         if (hlOn) text = "AI 답변 글을 선택하면 적용/취소 바가 떠요 · 저장된 형광펜을 누르면 메모 편집";
         else if (memoOn) text = "메모를 남길 AI 답변 구간을 선택하세요 · 저장된 형광펜을 누르면 편집";
-        else text = "🖍️ 형광펜이나 📝 메모를 켜고 AI 답변의 문장을 선택하세요";
+        else if (selOn) text = "복사할 말풍선을 체크하세요 · 회의 묶음은 회의 전체 선택 버튼으로 한 번에";
+        else text = "🖍️ 형광펜 · 📝 메모 · ↗️ 선택 중 하나를 켜 보세요";
       }
       hint.textContent = text;
     }
@@ -1653,6 +1668,7 @@
     var showMemo = Boolean(pending && state.annotMode === "memo");
     if (hlBar) hlBar.hidden = !showHl;
     if (memoBar) memoBar.hidden = !showMemo;
+    updateSelectBar();
     if (!pending) return;
     var quoted = '"' + (pending.quote || "") + '"';
     if (showHl) {
@@ -1689,7 +1705,7 @@
 
   // 블록 선택(window.getSelection)을 감지해 확정 바를 띄운다. 자동 저장하지 않는다(안드로이드 손잡이 조절 보호).
   function captureSelectionFromWindow() {
-    if (!state.annotMode) return;
+    if (state.annotMode !== "highlight" && state.annotMode !== "memo") return;
     if (state.annModal) return;
     var sel = null;
     try {
@@ -1746,6 +1762,7 @@
     state.annotHintOverride = "";
     state.memoError = "";
     state.annModal = null;
+    state.selectIds = [];
     var memoInput = $("memo-input");
     if (memoInput) {
       memoInput.value = "";
@@ -2115,11 +2132,284 @@
     }
   }
 
+  /* ---- ↗️ 선택 모드 → 새 방으로 복사(/api/rooms/branch) ---- */
+
+  function selectModeOn() {
+    return state.annotMode === "select";
+  }
+
+  function isSelectedItem(itemId) {
+    return state.selectIds.indexOf(itemId) >= 0;
+  }
+
+  // 현재 방에 표시되는 순서대로 선택된 item_id만 돌려준다(숨은 방·삭제된 항목 제외).
+  function selectedItemIdsInRoom() {
+    var ids = [];
+    visibleRoomItems().forEach(function (item) {
+      if (state.selectIds.indexOf(item.id) >= 0) ids.push(item.id);
+    });
+    return ids;
+  }
+
+  function meetingGroupItems(meetingId) {
+    if (!meetingId) return [];
+    return visibleRoomItems().filter(function (item) {
+      return item.meeting_id === meetingId;
+    });
+  }
+
+  function toggleSelectItem(itemId, force) {
+    var idx = state.selectIds.indexOf(itemId);
+    var select = force === undefined ? idx < 0 : Boolean(force);
+    if (select && idx < 0) state.selectIds.push(itemId);
+    if (!select && idx >= 0) state.selectIds.splice(idx, 1);
+    updateSelectBar();
+    renderChat();
+  }
+
+  function toggleMeetingSelection(meetingId) {
+    var group = meetingGroupItems(meetingId);
+    if (!group.length) return;
+    var allSelected = group.every(function (item) {
+      return isSelectedItem(item.id);
+    });
+    group.forEach(function (item) {
+      var idx = state.selectIds.indexOf(item.id);
+      if (!allSelected && idx < 0) state.selectIds.push(item.id);
+      if (allSelected && idx >= 0) state.selectIds.splice(idx, 1);
+    });
+    updateSelectBar();
+    renderChat();
+  }
+
+  function updateSelectBar() {
+    var bar = $("select-bar");
+    var countNode = $("select-count");
+    var copyBtn = $("select-copy");
+    var on = selectModeOn();
+    if (bar) bar.hidden = !on;
+    var count = selectedItemIdsInRoom().length;
+    if (countNode) countNode.textContent = "선택한 " + count + "개";
+    if (copyBtn) copyBtn.disabled = !on || count === 0 || state.branchBusy;
+  }
+
+  function buildSelectCheck(item) {
+    var selected = isSelectedItem(item.id);
+    var button = create("button", "select-check" + (selected ? " is-selected" : ""), selected ? "☑" : "☐");
+    button.type = "button";
+    button.setAttribute("data-select-item", item.id);
+    button.setAttribute("aria-pressed", selected ? "true" : "false");
+    button.setAttribute("aria-label", selected ? "선택 해제" : "선택");
+    button.title = "복사할 말풍선 선택";
+    button.addEventListener("click", function (event) {
+      if (event && event.stopPropagation) event.stopPropagation();
+      toggleSelectItem(item.id);
+    });
+    return button;
+  }
+
+  function buildCopiedBadge(item) {
+    if (!item || !item.copied_from_id) return null;
+    var badge = create("span", "copied-badge", "복사됨");
+    badge.setAttribute("data-copied-badge", item.id);
+    badge.title = "새 방으로 복사된 말풍선";
+    return badge;
+  }
+
+  // 회의 묶음(meeting_id) 헤더: 회의 전체 선택 (N턴) 버튼
+  function renderMeetingSelectHeader(item) {
+    var group = meetingGroupItems(item.meeting_id);
+    var turns = Number(item.max_turns) || group.length || 0;
+    var allSelected =
+      group.length > 0 &&
+      group.every(function (it) {
+        return isSelectedItem(it.id);
+      });
+    var wrap = create("div", "meeting-select-head");
+    var button = create(
+      "button",
+      "meeting-select-btn" + (allSelected ? " is-selected" : ""),
+      (allSelected ? "회의 선택 해제" : "회의 전체 선택") + " (" + turns + "턴)"
+    );
+    button.type = "button";
+    button.setAttribute("data-select-meeting", item.meeting_id);
+    button.setAttribute("aria-pressed", allSelected ? "true" : "false");
+    button.addEventListener("click", function (event) {
+      if (event && event.stopPropagation) event.stopPropagation();
+      toggleMeetingSelection(item.meeting_id);
+    });
+    wrap.append(button);
+    return wrap;
+  }
+
+  // 새 방 이름 기본 추천: 첫 선택 항목 앞부분 요약 — 예) “이어서: 내년 AI 활용…” (1~30자)
+  function recommendedBranchName() {
+    var ids = selectedItemIdsInRoom();
+    var first = ids.length ? findFeedItem(ids[0]) : null;
+    var source = "";
+    if (first) {
+      source = first.meeting_id
+        ? stripMeetingHeader(first.topic || first.message || "")
+        : stripMeetingHeader(first.message || "");
+    }
+    source = String(source || "")
+      .replace(/\s+/g, " ")
+      .replace(/^\s+|\s+$/g, "");
+    var prefix = "이어서: ";
+    if (!source) return prefix + "이어 대화";
+    var maxBody = ROOM_NAME_MAX_CHARS - prefix.length;
+    var body = source;
+    if (body.length > maxBody) {
+      body = body.slice(0, maxBody - 1).replace(/\s+$/g, "") + "…";
+    }
+    return prefix + body;
+  }
+
+  function showChatToast(message) {
+    var node = $("chat-toast");
+    if (!node) return;
+    node.textContent = message || "";
+    node.hidden = !message;
+    if (state.toastTimer && typeof clearTimeout === "function") clearTimeout(state.toastTimer);
+    state.toastTimer = null;
+    if (message && typeof setTimeout === "function") {
+      state.toastTimer = setTimeout(function () {
+        state.toastTimer = null;
+        hideChatToast();
+      }, 4000);
+    }
+  }
+
+  function hideChatToast() {
+    var node = $("chat-toast");
+    if (!node) return;
+    node.hidden = true;
+    node.textContent = "";
+  }
+
+  function openBranchModal() {
+    var ids = selectedItemIdsInRoom();
+    if (!ids.length) return;
+    var modal = $("branch-modal");
+    if (!modal) return;
+    setText("branch-modal-error", "");
+    var input = $("branch-name-input");
+    if (input) {
+      input.value = recommendedBranchName();
+      try {
+        input.focus();
+        if (typeof input.select === "function") input.select();
+      } catch (err) {
+        /* ignore */
+      }
+    }
+    modal.hidden = false;
+  }
+
+  function closeBranchModal() {
+    var modal = $("branch-modal");
+    if (modal) modal.hidden = true;
+    setText("branch-modal-error", "");
+  }
+
+  // 새 방으로 복사 성공: 로컬 rooms·feedItems·annotations 병합 → 새 방으로 즉시 전환 → 선택 모드 종료 → 안내 토스트
+  function applyBranchResult(data) {
+    var room = data.room;
+    if (!state.rooms.some(function (r) { return r.id === room.id; })) state.rooms.push(room);
+    state.rooms = normalizeRooms(state.rooms);
+    var newItems = Array.isArray(data.items) ? data.items : [];
+    state.feedItems = mergeFeedItems(state.feedItems, newItems);
+    saveFeedCache(state.feedItems);
+    var newAnnotations = normalizeAnnotationMap(data.annotations);
+    if (Object.keys(newAnnotations).length) {
+      state.annotations = mergeAnnotations(state.annotations, newAnnotations);
+      saveAnnotationsCache(state.annotations);
+    }
+    // 선택 모드 종료
+    state.annotMode = null;
+    state.selectIds = [];
+    state.pendingSelection = null;
+    state.annotHintOverride = "";
+    state.memoError = "";
+    // 새 방으로 즉시 전환
+    state.clearedId = null;
+    state.currentRoomId = room.id;
+    saveCurrentRoomId(room.id);
+    setText("room-error", "");
+    updateClearButton();
+    renderRoomBar();
+    renderChat();
+    updateAnnotToolbar();
+    updateAnnotBars();
+    var itemCount = typeof data.copied_items_count === "number" ? data.copied_items_count : newItems.length;
+    var annCount =
+      typeof data.copied_annotations_count === "number"
+        ? data.copied_annotations_count
+        : Object.keys(newAnnotations).length;
+    showChatToast(itemCount + "개 메시지 · " + annCount + "개 표시 복사됨");
+  }
+
+  async function createBranchFromModal() {
+    if (state.branchBusy) return;
+    var input = $("branch-name-input");
+    var name = String(input && input.value !== undefined ? input.value : "")
+      .replace(/\s+/g, " ")
+      .replace(/^\s+|\s+$/g, "");
+    if (!name) {
+      setText("branch-modal-error", "방 이름을 입력해 주세요.");
+      return;
+    }
+    if (name.length > ROOM_NAME_MAX_CHARS) {
+      setText("branch-modal-error", "방 이름은 " + ROOM_NAME_MAX_CHARS + "자 이하로 입력해 주세요.");
+      return;
+    }
+    var itemIds = selectedItemIdsInRoom();
+    if (!itemIds.length) {
+      setText("branch-modal-error", "복사할 말풍선을 먼저 선택해 주세요.");
+      return;
+    }
+    state.branchBusy = true;
+    setBusy($("branch-create"), true);
+    updateSelectBar();
+    setText("branch-modal-error", "");
+    try {
+      var data = await api("/api/rooms/branch", {
+        method: "POST",
+        body: { name: name, item_ids: itemIds, copy_annotations: true },
+      });
+      var room = data && data.room;
+      if (!room || typeof room.id !== "string") throw new ApiError("새 방을 만들지 못했어요.", 0);
+      closeBranchModal();
+      applyBranchResult(data);
+    } catch (err) {
+      if (err && err.status === 401) {
+        closeBranchModal();
+        return;
+      }
+      setText("branch-modal-error", (err && err.message) || "새 방으로 복사하지 못했어요.");
+    } finally {
+      state.branchBusy = false;
+      setBusy($("branch-create"), false);
+      updateSelectBar();
+    }
+  }
+
+  function cancelSelectMode() {
+    state.selectIds = [];
+    if (state.annotMode === "select") state.annotMode = null;
+    updateAnnotToolbar();
+    updateAnnotBars();
+    renderChat();
+  }
+
   function renderMyBubble(item, displayText) {
     var wrap = create("div", "msg msg--me");
     var meta = create("div", "msg-meta");
+    if (selectModeOn()) meta.append(buildSelectCheck(item));
     meta.append(create("span", "msg-name", "나"));
     if (item.meeting_id) meta.append(create("span", "turn-badge", turnBadge(item)));
+    var copied = buildCopiedBadge(item);
+    if (copied) meta.append(copied);
     meta.append(create("time", "msg-time", formatTime(item.created_at)));
     wrap.append(meta);
 
@@ -2202,8 +2492,11 @@
 
     var body = create("div", "msg-body");
     var meta = create("div", "msg-meta");
+    if (selectModeOn()) meta.append(buildSelectCheck(item));
     meta.append(create("span", "msg-name", agent.name));
     if (item.meeting_id) meta.append(create("span", "turn-badge", turnBadge(item)));
+    var copiedBadge = buildCopiedBadge(item);
+    if (copiedBadge) meta.append(copiedBadge);
     meta.append(create("time", "msg-time", formatTime(item.replied_at || item.created_at)));
     body.append(meta);
 
@@ -2274,8 +2567,13 @@
   }
 
   function pendingLineFor(item, alignClass) {
+    var check = selectModeOn() ? buildSelectCheck(item) : null;
     if (item.error) {
       var wrap = create("p", "pending-line " + alignClass + " pending-line--error");
+      if (check) {
+        wrap.append(check);
+        wrap.append(document.createTextNode(" "));
+      }
       wrap.append(create("span", "", "⚠️ " + item.error));
       if (item.source === "gemini") {
         wrap.append(document.createTextNode(" "));
@@ -2288,7 +2586,13 @@
       }
       return wrap;
     }
-    return create("p", "pending-line " + alignClass, "⏳ 다음 답변을 기다려요");
+    var line = create("p", "pending-line " + alignClass);
+    if (check) {
+      line.append(check);
+      line.append(document.createTextNode(" "));
+    }
+    line.append(document.createTextNode("⏳ 다음 답변을 기다려요"));
+    return line;
   }
 
   async function retryGemini(itemId) {
@@ -2396,6 +2700,7 @@
       else empty.textContent = "아직 대화가 없어요. 아래에서 첫 질문이나 회의를 시작해 보세요.";
     }
 
+    var lastMeetingId = null;
     for (var j = 0; j < items.length; j += 1) {
       var item = items[j];
       var itemAnns = byItem[item.id] || [];
@@ -2405,6 +2710,10 @@
       }
       if (item.meeting_id) {
         var firstTurn = Number(item.turn_index) === 1;
+        // ↗️ 선택 모드: 회의 묶음 첫 말풍선 위에 '회의 전체 선택 (N턴)' 버튼
+        if (selectModeOn() && item.meeting_id !== lastMeetingId) {
+          container.append(renderMeetingSelectHeader(item));
+        }
         if (firstTurn) {
           container.append(renderMyBubble(item, stripMeetingHeader(item.topic || item.message || "")));
         } else {
@@ -2412,7 +2721,9 @@
         }
         if (item.status === "done" && item.reply) container.append(renderAgentBubble(item, itemAnns));
         else container.append(pendingLineFor(item, firstTurn ? "pending-line--right" : "pending-line--center"));
+        lastMeetingId = item.meeting_id;
       } else {
+        lastMeetingId = null;
         container.append(renderMyBubble(item, stripMeetingHeader(item.message || "")));
         if (item.status === "done" && item.reply) container.append(renderAgentBubble(item, itemAnns));
         else container.append(pendingLineFor(item, "pending-line--right"));
@@ -2422,6 +2733,7 @@
     updateFocusButton(annotatedCount);
     updateChatStatus(roomItems);
     updateClearButton();
+    updateSelectBar();
     container.dataset.rendered = "1";
     if (items.length && (wasNearBottom || firstRender)) {
       container.scrollTop = container.scrollHeight;
@@ -2883,6 +3195,11 @@
     });
     document.addEventListener("keydown", function (event) {
       if (!event || event.key !== "Escape") return;
+      var branchModal = $("branch-modal");
+      if (branchModal && !branchModal.hidden) {
+        closeBranchModal();
+        return;
+      }
       if (state.annModal) {
         closeAnnotationModal();
         return;
@@ -2893,6 +3210,39 @@
       }
       if (state.annotMode) setAnnotMode(null);
     });
+
+    // ↗️ 선택 모드 → 새 방으로 복사 모달
+    var modeSelect = $("mode-select");
+    if (modeSelect) {
+      modeSelect.addEventListener("click", function () {
+        setAnnotMode("select");
+      });
+    }
+    var selectCopy = $("select-copy");
+    if (selectCopy) selectCopy.addEventListener("click", openBranchModal);
+    var selectCancel = $("select-cancel");
+    if (selectCancel) selectCancel.addEventListener("click", cancelSelectMode);
+    var branchCreate = $("branch-create");
+    if (branchCreate) branchCreate.addEventListener("click", createBranchFromModal);
+    var branchCancel = $("branch-cancel");
+    if (branchCancel) branchCancel.addEventListener("click", closeBranchModal);
+    var branchNameInput = $("branch-name-input");
+    if (branchNameInput) {
+      branchNameInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          createBranchFromModal();
+        } else if (event.key === "Escape") {
+          closeBranchModal();
+        }
+      });
+    }
+    var branchModal = $("branch-modal");
+    if (branchModal) {
+      branchModal.addEventListener("click", function (event) {
+        if (event && event.target === branchModal) closeBranchModal();
+      });
+    }
 
     $("md-copy").addEventListener("click", copyMarkdown);
     $("md-close").addEventListener("click", closeMdModal);
@@ -2953,6 +3303,8 @@
     updateClearButton();
     updatePromptCount();
     updatePromptButtons();
+    closeBranchModal();
+    hideChatToast();
     renderRoomBar();
     renderOfficeList();
     renderChat();

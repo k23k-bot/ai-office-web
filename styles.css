@@ -866,6 +866,129 @@ textarea:focus-visible {
   overflow-wrap: anywhere;
 }
 
+/* ↗️ 선택 모드: 선택한 말풍선을 새 방으로 복사하는 플로팅 바 */
+.select-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  background: #eef4ff;
+  border: 1px solid #9db8f0;
+  border-radius: 12px;
+  padding: 7px 10px;
+  max-width: 100%;
+  min-width: 0;
+  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.08);
+}
+
+.select-bar[hidden] {
+  display: none;
+}
+
+.select-count {
+  font-size: 12px;
+  font-weight: 800;
+  color: #1d3f8a;
+  white-space: nowrap;
+}
+
+.select-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.select-bar .ghost-button,
+.select-bar .primary-button {
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.select-bar .primary-button:disabled {
+  opacity: 0.45;
+}
+
+/* 선택 모드 체크박스 */
+.select-check {
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 1px 6px;
+  font-size: 14px;
+  line-height: 1.3;
+  font-weight: 700;
+}
+
+.select-check.is-selected,
+.select-check[aria-pressed="true"] {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+
+/* 회의 묶음 헤더: 회의 전체 선택 (N턴) */
+.meeting-select-head {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+.meeting-select-btn {
+  border: 1px dashed #9db8f0;
+  background: #eef4ff;
+  color: #1d3f8a;
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meeting-select-btn.is-selected,
+.meeting-select-btn[aria-pressed="true"] {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+
+/* 복사된 말풍선 배지 */
+.copied-badge {
+  display: inline-block;
+  background: #eef4ff;
+  border: 1px solid #9db8f0;
+  color: #1d3f8a;
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* 복사 완료 안내 토스트 */
+.chat-toast {
+  margin: 0;
+  align-self: flex-start;
+  max-width: 100%;
+  background: #1d3f8a;
+  color: #fff;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.chat-toast[hidden] {
+  display: none;
+}
+
 /* 선택 확정 바 (하이라이트 / 메모) */
 .annot-confirm-bar {
   background: var(--surface);
