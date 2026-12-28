@@ -6,8 +6,11 @@
  * - 방법 A(추가 비용 0원): /api/agent-chat/feed 응답을 localStorage(FEED_CACHE_KEY)에 id 기준으로 병합·캐시한다.
  *   서버 재배포로 피드가 비어도 캐시된 대화가 화면에 그대로 유지된다.
  * - 다중 회의방(/api/rooms): 상단 칩 바에서 방 전환·생성·삭제, 메시지는 현재 방의 room_id로 전송한다.
- * - 하이라이트·태그·메모(/api/annotations): localStorage(ANNOTATIONS_KEY) 캐시와 서버를 updated_at 최신 우선으로 병합한다.
- *   로컬 캐시가 서버보다 새로우면 /api/admin/import-annotations로 서버에 되돌려 복원한다.
+ * - 구간 하이라이트·메모(annotations, /api/annotations): AI 말풍선 안의 선택 구간(span)만 형광펜(<mark>)·태그·메모로 저장한다.
+ *   상단 도구 모음의 🖍️ 하이라이트 / 📝 메모 1세트로 모드를 켜고(토글), 블록 선택 후 확정 바에서 적용/저장한다.
+ *   저장된 형광펜 클릭/탭 → 메모 보기·수정·태그 변경·삭제 팝업. 옛 말풍선 전체(legacy) annotation도 호환한다.
+ *   localStorage(ANNOTATIONS_KEY) 캐시와 서버를 updated_at 최신 우선으로 병합하고, 로컬이 새로우면
+ *   /api/admin/import-annotations로 서버에 되돌려 복원한다.
  */
 (function () {
   "use strict";
@@ -20,9 +23,10 @@
   var SESSION_FALLBACK_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 서버가 expires_in을 안 주면 30일로 간주
   var FEED_CACHE_KEY = "aiOffice.feedCache"; // localStorage: 피드 자동 캐시(방법 A · 0원)
   var FEED_CACHE_LIMIT = 300; // 캐시·병합 후 최대 보관 건수(서버 보관 한도 300건과 동일)
-  var ANNOTATIONS_KEY = "aiOffice.annotations"; // localStorage: 하이라이트·태그·메모 캐시(서버와 병합)
+  var ANNOTATIONS_KEY = "aiOffice.annotations"; // localStorage: 구간 하이라이트·태그·메모 캐시(서버와 병합)
   var CURRENT_ROOM_KEY = "aiOffice.currentRoom"; // 마지막으로 보던 회의방 id
   var MEMO_MAX_CHARS = 500; // 서버와 동일
+  var ANNOTATION_QUOTE_MAX_CHARS = 500; // 서버와 동일
   var ROOM_NAME_MAX_CHARS = 30; // 서버와 동일
   var ANNOTATION_TAGS = [
     { key: "idea", label: "💡 아이디어" },
@@ -61,14 +65,15 @@
     rooms: [{ id: "general", name: "기본 방", created_at: null }], // 회의방 목록(기본 방 항상 첫 번째)
     currentRoomId: "general", // 현재 선택된 회의방 id
     roomBusy: false, // 방 생성/삭제 요청 진행 중
-    annotations: {}, // item_id -> { item_id, highlighted, tag, memo, updated_at }
-    annotationSeq: {}, // item_id -> number (늦게 도착한 응답이 최신 상태를 덮지 않게)
+    annotations: {}, // annotation_id -> { id, item_id, start_offset, end_offset, quote, highlighted, tag, memo, updated_at }
+    annotationSeq: {}, // annotation_id -> number (늦게 도착한 응답이 최신 상태를 덮지 않게)
     annotationsLoaded: false,
     focusOnly: false, // 🖍️ 모아 보기 필터
-    memoEditing: null, // 인라인 메모 입력창이 열린 item_id
-    memoDrafts: {}, // item_id -> 입력 중인 메모
-    memoTextarea: null, // 열려 있는 메모 입력창 참조(포커스용)
-    memoCounter: null, // 열려 있는 메모 글자 수 표시 참조
+    annotMode: null, // null | "highlight" | "memo" (상단 1세트 토글, ESC/취소로도 해제)
+    pendingSelection: null, // { itemId, start, end, quote, text, tag, memo } — 블록 선택 후 확정 대기
+    annotHintOverride: "", // 상단 안내 줄에 잠깐 띄우는 메시지(겹침 처리 등)
+    memoError: "", // 메모 모드 확정 바 오류
+    annModal: null, // { id, tag } — 저장된 형광펜 메모·태그 편집 팝업
     clearedId: null, // 화면 표시만 정리(서버 삭제 아님)
     officeSyncing: false,
     ackPending: {},
@@ -254,20 +259,48 @@
     return String(value === undefined || value === null ? "" : value).replace(/^\s+|\s+$/g, "");
   }
 
-  function normalizeAnnotation(itemId, raw) {
-    if (!itemId || typeof itemId !== "string") return null;
+  function normalizeAnnotation(raw, fallbackId) {
     if (!raw || typeof raw !== "object") return null;
+    var id = typeof raw.id === "string" && raw.id ? raw.id : "";
+    if (!id && typeof fallbackId === "string" && fallbackId) id = fallbackId;
+    if (!id && typeof raw.item_id === "string" && raw.item_id) id = raw.item_id;
+    if (!id) return null;
+    var itemId = typeof raw.item_id === "string" && raw.item_id ? raw.item_id : id;
+    var startOffset = raw.start_offset;
+    var endOffset = raw.end_offset;
+    startOffset =
+      typeof startOffset === "number" && isFinite(startOffset) && startOffset >= 0 ? Math.floor(startOffset) : null;
+    endOffset =
+      typeof endOffset === "number" && isFinite(endOffset) && endOffset >= 0 ? Math.floor(endOffset) : null;
+    if (startOffset === null || endOffset === null || endOffset <= startOffset) {
+      startOffset = null;
+      endOffset = null;
+    }
+    var quote = null;
+    if (typeof raw.quote === "string") {
+      quote = raw.quote;
+      if (quote.length > ANNOTATION_QUOTE_MAX_CHARS) quote = quote.slice(0, ANNOTATION_QUOTE_MAX_CHARS);
+      if (!trimText(quote)) quote = null;
+    }
     var memo = raw.memo === undefined || raw.memo === null ? "" : String(raw.memo);
     if (memo.length > MEMO_MAX_CHARS) memo = memo.slice(0, MEMO_MAX_CHARS);
     memo = trimText(memo);
     var updated = typeof raw.updated_at === "string" && raw.updated_at ? raw.updated_at : "1970-01-01T00:00:00.000Z";
     return {
+      id: id,
       item_id: itemId,
+      start_offset: startOffset,
+      end_offset: endOffset,
+      quote: quote,
       highlighted: Boolean(raw.highlighted),
       tag: isValidTag(raw.tag) ? raw.tag : null,
       memo: memo,
       updated_at: updated,
     };
+  }
+
+  function isLegacyAnnotation(ann) {
+    return Boolean(ann) && ann.start_offset === null && ann.end_offset === null && !ann.quote;
   }
 
   function annotationIsEmpty(ann) {
@@ -282,26 +315,34 @@
   function normalizeAnnotationMap(raw) {
     var out = {};
     if (!raw || typeof raw !== "object") return out;
+    function add(fallbackId, entry) {
+      var ann = normalizeAnnotation(entry, fallbackId);
+      if (ann && !annotationIsEmpty(ann)) out[ann.id] = ann;
+    }
+    if (Array.isArray(raw)) {
+      raw.forEach(function (entry) {
+        add("", entry);
+      });
+      return out;
+    }
     Object.keys(raw).forEach(function (key) {
-      var entry = raw[key];
-      var itemId = entry && typeof entry.item_id === "string" && entry.item_id ? entry.item_id : key;
-      var ann = normalizeAnnotation(itemId, entry);
-      if (ann && !annotationIsEmpty(ann)) out[itemId] = ann;
+      add(key, raw[key]);
     });
     return out;
   }
 
-  // 두 annotation 맵을 updated_at 최신 우선으로 병합한다(같으면 incoming 우선).
+  // 두 annotation 맵(annotation id 키)을 updated_at 최신 우선으로 병합한다(같으면 incoming 우선).
   function mergeAnnotations(base, incoming) {
     var merged = {};
     Object.keys(base || {}).forEach(function (id) {
-      merged[id] = base[id];
+      var ann = normalizeAnnotation(base[id], id);
+      if (ann && !annotationIsEmpty(ann)) merged[ann.id] = ann;
     });
     Object.keys(incoming || {}).forEach(function (id) {
-      var next = normalizeAnnotation(id, incoming[id]);
+      var next = normalizeAnnotation(incoming[id], id);
       if (!next || annotationIsEmpty(next)) return;
-      var prev = merged[id];
-      if (!prev || annotationTime(next) >= annotationTime(prev)) merged[id] = next;
+      var prev = merged[next.id];
+      if (!prev || annotationTime(next) >= annotationTime(prev)) merged[next.id] = next;
     });
     return merged;
   }
@@ -515,8 +556,8 @@
     state.session = null;
     state.promptSettings = null;
     state.promptBusy = false;
-    state.memoEditing = null;
-    state.memoDrafts = {};
+    state.annotMode = null;
+    clearPendingAnnotState();
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
@@ -542,6 +583,8 @@
     renderRoomBar();
     renderOfficeList();
     renderChat();
+    updateAnnotToolbar();
+    updateAnnotBars();
     updatePromptCount();
     updatePromptButtons();
     startTimers();
@@ -633,8 +676,8 @@
     state.session = null;
     state.promptSettings = null;
     state.promptBusy = false;
-    state.memoEditing = null;
-    state.memoDrafts = {};
+    state.annotMode = null;
+    clearPendingAnnotState();
     stopTimers();
     $("app-view").hidden = true;
     $("login-view").hidden = false;
@@ -660,6 +703,10 @@
     $("panel-office").hidden = state.tab !== "office";
     $("panel-chat").hidden = state.tab !== "chat";
     $("panel-prompt").hidden = state.tab !== "prompt";
+    if (state.tab !== "chat" && state.pendingSelection) {
+      state.pendingSelection = null;
+      updateAnnotBars();
+    }
     if (state.tab === "chat") {
       renderRoomBar();
       renderChat();
@@ -1113,8 +1160,7 @@
     }
     state.currentRoomId = target;
     state.clearedId = null;
-    state.memoEditing = null;
-    state.memoDrafts = {};
+    clearPendingAnnotState();
     saveCurrentRoomId(target);
     setText("room-error", "");
     updateClearButton();
@@ -1212,16 +1258,24 @@
   function removeRoomLocally(roomId) {
     // 서버에서 지워진 방의 메시지·annotation을 로컬 캐시에서도 정리한다.
     var remaining = [];
+    var removedIds = {};
     state.feedItems.forEach(function (item) {
       var itemRoom = item.room_id || "general";
       if (itemRoom === roomId) {
-        delete state.annotations[item.id];
-        if (state.memoEditing === item.id) state.memoEditing = null;
-        delete state.memoDrafts[item.id];
+        removedIds[item.id] = true;
       } else {
         remaining.push(item);
       }
     });
+    Object.keys(state.annotations || {}).forEach(function (annId) {
+      var ann = state.annotations[annId];
+      if (ann && removedIds[ann.item_id]) {
+        delete state.annotations[annId];
+        delete state.annotationSeq[annId];
+      }
+    });
+    if (state.pendingSelection && removedIds[state.pendingSelection.itemId]) state.pendingSelection = null;
+    if (state.annModal && !state.annotations[state.annModal.id]) state.annModal = null;
     state.feedItems = remaining;
     saveFeedCache(remaining);
     saveAnnotationsCache(state.annotations);
@@ -1235,49 +1289,112 @@
     }
   }
 
-  /* ------------------------------------------------------------ 하이라이트·태그·메모 */
+  /* ------------------------------------------------------------ 구간 하이라이트·태그·메모 */
 
-  function annotationFor(itemId) {
-    var ann = state.annotations[itemId];
-    return ann && !annotationIsEmpty(ann) ? ann : null;
+  function findFeedItem(itemId) {
+    for (var i = 0; i < state.feedItems.length; i += 1) {
+      if (state.feedItems[i].id === itemId) return state.feedItems[i];
+    }
+    return null;
+  }
+
+  function sortAnnotations(list) {
+    return list.slice().sort(function (a, b) {
+      var as = a.start_offset;
+      var bs = b.start_offset;
+      if (as === null && bs === null) return a.id < b.id ? -1 : 1;
+      if (as === null) return -1;
+      if (bs === null) return 1;
+      if (as !== bs) return as - bs;
+      return (a.end_offset || 0) - (b.end_offset || 0);
+    });
+  }
+
+  function annotationsForItem(itemId) {
+    var list = [];
+    Object.keys(state.annotations || {}).forEach(function (id) {
+      var ann = state.annotations[id];
+      if (ann && ann.item_id === itemId && !annotationIsEmpty(ann)) list.push(ann);
+    });
+    return sortAnnotations(list);
+  }
+
+  function groupAnnotationsByItem() {
+    var map = {};
+    Object.keys(state.annotations || {}).forEach(function (id) {
+      var ann = normalizeAnnotation(state.annotations[id], id);
+      if (!ann || annotationIsEmpty(ann)) return;
+      if (!map[ann.item_id]) map[ann.item_id] = [];
+      map[ann.item_id].push(ann);
+    });
+    Object.keys(map).forEach(function (itemId) {
+      map[itemId] = sortAnnotations(map[itemId]);
+    });
+    return map;
   }
 
   function hasAnnotation(itemId) {
-    return Boolean(annotationFor(itemId));
+    return annotationsForItem(itemId).length > 0;
   }
 
-  function applyLocalAnnotation(itemId, next) {
-    if (annotationIsEmpty(next)) delete state.annotations[itemId];
-    else state.annotations[itemId] = next;
-    saveAnnotationsCache(state.annotations);
-    renderChat();
+  function newLocalAnnotationId() {
+    var hex = "0123456789abcdef";
+    for (var attempt = 0; attempt < 30; attempt += 1) {
+      var id = "ann-";
+      for (var i = 0; i < 8; i += 1) id += hex.charAt(Math.floor(Math.random() * 16));
+      if (!state.annotations[id]) return id;
+    }
+    return "ann-" + String(Date.now()).slice(-8);
   }
 
-  async function pushAnnotation(itemId) {
+  // 로컬 annotation을 새 id로 저장하고 서버에 PUT(없으면 생성)으로 올린다.
+  async function pushAnnotationSave(annId) {
     if (!state.session) return;
-    var ann = state.annotations[itemId];
-    var seq = (state.annotationSeq[itemId] || 0) + 1;
-    state.annotationSeq[itemId] = seq;
+    var ann = state.annotations[annId];
+    var seq = (state.annotationSeq[annId] || 0) + 1;
+    state.annotationSeq[annId] = seq;
     try {
       if (!ann || annotationIsEmpty(ann)) {
-        await api("/api/annotations/" + encodeURIComponent(itemId), { method: "DELETE" });
+        await api("/api/annotations/" + encodeURIComponent(annId), { method: "DELETE" });
         return;
       }
-      var data = await api("/api/annotations/" + encodeURIComponent(itemId), {
+      var data = await api("/api/annotations/" + encodeURIComponent(annId), {
         method: "PUT",
-        body: { highlighted: Boolean(ann.highlighted), tag: ann.tag || null, memo: ann.memo || "" },
+        body: {
+          item_id: ann.item_id,
+          start_offset: ann.start_offset,
+          end_offset: ann.end_offset,
+          quote: ann.quote,
+          highlighted: Boolean(ann.highlighted),
+          tag: ann.tag || null,
+          memo: ann.memo || "",
+        },
       });
-      if (state.annotationSeq[itemId] !== seq) return;
+      if (state.annotationSeq[annId] !== seq) return;
       if (data && data.deleted) {
-        delete state.annotations[itemId];
+        delete state.annotations[annId];
       } else if (data && data.annotation) {
-        var saved = normalizeAnnotation(itemId, data.annotation);
-        if (saved && !annotationIsEmpty(saved)) state.annotations[itemId] = saved;
+        var saved = normalizeAnnotation(data.annotation, annId);
+        if (saved && !annotationIsEmpty(saved)) {
+          if (saved.id !== annId) delete state.annotations[annId];
+          state.annotations[saved.id] = saved;
+        }
       }
       saveAnnotationsCache(state.annotations);
       renderChat();
     } catch (err) {
       /* 오프라인·서버 오류(404 포함): 로컬 캐시에 남겨 두고 다음 동기화 때 서버로 복원한다. */
+    }
+  }
+
+  async function pushAnnotationDelete(annId) {
+    if (!state.session) return;
+    var seq = (state.annotationSeq[annId] || 0) + 1;
+    state.annotationSeq[annId] = seq;
+    try {
+      await api("/api/annotations/" + encodeURIComponent(annId), { method: "DELETE" });
+    } catch (err) {
+      /* 401은 api()가 처리. 그 밖의 오류는 다음 동기화에서 다시 맞춘다. */
     }
   }
 
@@ -1316,75 +1433,587 @@
     }
   }
 
-  function toggleHighlight(itemId) {
-    var current = annotationFor(itemId);
-    var next = normalizeAnnotation(itemId, {
-      highlighted: current ? !current.highlighted : true,
-      tag: current ? current.tag : null,
-      memo: current ? current.memo : "",
-      updated_at: new Date().toISOString(),
+  /* ---- DOM 텍스트 위치/선택 헬퍼 ---- */
+
+  function isTextNode(node) {
+    return Boolean(node) && (node.nodeType === 3 || node.tagName === "#TEXT");
+  }
+
+  function nodeTextOf(node) {
+    if (!node) return "";
+    if (isTextNode(node)) {
+      if (node.nodeValue !== undefined && node.nodeValue !== null) return String(node.nodeValue);
+      return String(node.textContent || "");
+    }
+    return "";
+  }
+
+  function childNodesOf(node) {
+    if (!node) return [];
+    if (node.childNodes !== undefined && node.childNodes !== null) return node.childNodes;
+    return node.children || [];
+  }
+
+  function isNodeInside(root, target) {
+    if (!root || !target) return false;
+    if (root === target) return true;
+    var kids = childNodesOf(root);
+    for (var i = 0; i < kids.length; i += 1) {
+      if (isNodeInside(kids[i], target)) return true;
+    }
+    return false;
+  }
+
+  function textLengthOf(node) {
+    if (!node) return 0;
+    if (isTextNode(node)) return nodeTextOf(node).length;
+    var total = 0;
+    var kids = childNodesOf(node);
+    for (var i = 0; i < kids.length; i += 1) total += textLengthOf(kids[i]);
+    return total;
+  }
+
+  function collectText(node) {
+    if (!node) return "";
+    if (isTextNode(node)) return nodeTextOf(node);
+    var out = "";
+    var kids = childNodesOf(node);
+    for (var i = 0; i < kids.length; i += 1) out += collectText(kids[i]);
+    return out;
+  }
+
+  // root 안의 (문자열 위치) → (텍스트 노드, offset) 지점
+  function pointAtTextOffset(root, position) {
+    var total = 0;
+    var found = null;
+    function walk(node) {
+      if (found) return;
+      if (isTextNode(node)) {
+        var len = nodeTextOf(node).length;
+        if (position <= total + len) {
+          found = { node: node, offset: Math.max(0, position - total) };
+          return;
+        }
+        total += len;
+        return;
+      }
+      var kids = childNodesOf(node);
+      for (var i = 0; i < kids.length; i += 1) walk(kids[i]);
+    }
+    walk(root);
+    return found;
+  }
+
+  // root의 글이 시작하는 위치부터 (targetNode, targetOffset)까지의 문자 수
+  function offsetAtPoint(root, targetNode, targetOffset) {
+    var total = 0;
+    var found = -1;
+    function walk(node) {
+      if (found >= 0) return;
+      if (node === targetNode) {
+        if (isTextNode(node)) {
+          var off = Number(targetOffset) || 0;
+          found = total + Math.max(0, Math.min(off, nodeTextOf(node).length));
+          return;
+        }
+        var kids = childNodesOf(node);
+        var count = Math.max(0, Math.min(Number(targetOffset) || 0, kids.length));
+        var add = 0;
+        for (var i = 0; i < count; i += 1) add += textLengthOf(kids[i]);
+        found = total + add;
+        return;
+      }
+      if (isTextNode(node)) {
+        total += nodeTextOf(node).length;
+        return;
+      }
+      var children = childNodesOf(node);
+      for (var j = 0; j < children.length; j += 1) walk(children[j]);
+    }
+    walk(root);
+    return found;
+  }
+
+  function findAgentBubbles(root) {
+    var out = [];
+    function walk(node) {
+      if (!node) return;
+      if (typeof node.getAttribute === "function" && node.getAttribute("data-agent-item")) out.push(node);
+      var kids = childNodesOf(node);
+      for (var i = 0; i < kids.length; i += 1) walk(kids[i]);
+    }
+    walk(root);
+    return out;
+  }
+
+  function bubbleForNode(node) {
+    var container = $("chat-messages");
+    if (!container || !node) return null;
+    var bubbles = findAgentBubbles(container);
+    for (var i = 0; i < bubbles.length; i += 1) {
+      if (isNodeInside(bubbles[i], node)) return bubbles[i];
+    }
+    return null;
+  }
+
+  function hasActiveTextSelection() {
+    try {
+      var sel = window.getSelection ? window.getSelection() : null;
+      if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
+      return trimText(sel.toString() || "").length > 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function clearNativeSelection() {
+    try {
+      var sel = window.getSelection ? window.getSelection() : null;
+      if (sel && typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  function hasObservedSelection() {
+    try {
+      var sel = window.getSelection ? window.getSelection() : null;
+      if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
+      return trimText(sel.toString() || "").length > 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /* ---- 모드 토글 · 확정 바 ---- */
+
+  function setAnnotMode(mode) {
+    var next = mode === "highlight" || mode === "memo" ? mode : null;
+    if (state.annotMode === next) next = null; // 다시 누르면 해제
+    state.annotMode = next;
+    state.pendingSelection = null;
+    state.annotHintOverride = "";
+    state.memoError = "";
+    var memoInput = $("memo-input");
+    if (memoInput) {
+      memoInput.value = "";
+      memoInput.removeAttribute("data-pending-key");
+    }
+    if (!next) clearNativeSelection();
+    updateAnnotToolbar();
+    updateAnnotBars();
+  }
+
+  function updateAnnotToolbar() {
+    var hl = $("mode-highlight");
+    var memo = $("mode-memo");
+    var hint = $("annot-hint");
+    var hlOn = state.annotMode === "highlight";
+    var memoOn = state.annotMode === "memo";
+    if (hl) {
+      hl.setAttribute("aria-pressed", hlOn ? "true" : "false");
+      hl.classList.toggle("is-active", hlOn);
+    }
+    if (memo) {
+      memo.setAttribute("aria-pressed", memoOn ? "true" : "false");
+      memo.classList.toggle("is-active", memoOn);
+    }
+    if (hint) {
+      var text = state.annotHintOverride;
+      if (!text) {
+        if (hlOn) text = "AI 답변 글을 선택하면 적용/취소 바가 떠요 · 저장된 형광펜을 누르면 메모 편집";
+        else if (memoOn) text = "메모를 남길 AI 답변 구간을 선택하세요 · 저장된 형광펜을 누르면 편집";
+        else text = "🖍️ 형광펜이나 📝 메모를 켜고 AI 답변의 문장을 선택하세요";
+      }
+      hint.textContent = text;
+    }
+  }
+
+  function renderTagChips(container, selectedTag, onPick) {
+    if (!container) return;
+    container.textContent = "";
+    ANNOTATION_TAGS.forEach(function (entry) {
+      var chip = create("button", "tag-chip tag-chip--" + entry.key, entry.label);
+      chip.type = "button";
+      var pressed = selectedTag === entry.key;
+      chip.setAttribute("aria-pressed", pressed ? "true" : "false");
+      chip.setAttribute("data-tag-key", entry.key);
+      chip.addEventListener("click", function () {
+        onPick(entry.key);
+      });
+      container.append(chip);
     });
-    applyLocalAnnotation(itemId, next);
-    pushAnnotation(itemId);
   }
 
-  function setAnnotationTag(itemId, tag) {
-    var current =
-      annotationFor(itemId) || normalizeAnnotation(itemId, { highlighted: true, updated_at: new Date().toISOString() });
-    var next = normalizeAnnotation(itemId, {
-      highlighted: current.highlighted,
-      tag: current.tag === tag ? null : tag,
-      memo: current.memo,
-      updated_at: new Date().toISOString(),
+  function updateAnnotBars() {
+    var pending = state.pendingSelection;
+    var hlBar = $("hl-bar");
+    var memoBar = $("memo-bar");
+    var showHl = Boolean(pending && state.annotMode === "highlight");
+    var showMemo = Boolean(pending && state.annotMode === "memo");
+    if (hlBar) hlBar.hidden = !showHl;
+    if (memoBar) memoBar.hidden = !showMemo;
+    if (!pending) return;
+    var quoted = '"' + (pending.quote || "") + '"';
+    if (showHl) {
+      var hlQuote = $("hl-quote");
+      if (hlQuote) hlQuote.textContent = quoted;
+      renderTagChips($("hl-tags"), pending.tag || null, function (key) {
+        if (!state.pendingSelection) return;
+        state.pendingSelection.tag = state.pendingSelection.tag === key ? null : key;
+        updateAnnotBars();
+      });
+      var hlNote = $("hl-note");
+      if (hlNote) hlNote.textContent = state.annotHintOverride || "";
+    }
+    if (showMemo) {
+      var memoQuote = $("memo-quote");
+      if (memoQuote) memoQuote.textContent = quoted;
+      renderTagChips($("memo-tags"), pending.tag || null, function (key) {
+        if (!state.pendingSelection) return;
+        state.pendingSelection.tag = state.pendingSelection.tag === key ? null : key;
+        updateAnnotBars();
+      });
+      var memoInput = $("memo-input");
+      var key = pending.itemId + ":" + pending.start + ":" + pending.end;
+      if (memoInput && memoInput.getAttribute("data-pending-key") !== key) {
+        memoInput.value = "";
+        memoInput.setAttribute("data-pending-key", key);
+      }
+      var memoCount = $("memo-count");
+      if (memoCount) memoCount.textContent = String((memoInput && memoInput.value) || "").length + " / " + MEMO_MAX_CHARS;
+      var memoErr = $("memo-bar-error");
+      if (memoErr) memoErr.textContent = state.memoError || "";
+    }
+  }
+
+  // 블록 선택(window.getSelection)을 감지해 확정 바를 띄운다. 자동 저장하지 않는다(안드로이드 손잡이 조절 보호).
+  function captureSelectionFromWindow() {
+    if (!state.annotMode) return;
+    if (state.annModal) return;
+    var sel = null;
+    try {
+      sel = window.getSelection ? window.getSelection() : null;
+    } catch (err) {
+      sel = null;
+    }
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return;
+    var range = null;
+    try {
+      range = sel.getRangeAt(0);
+    } catch (err) {
+      range = null;
+    }
+    if (!range || range.collapsed) return;
+    var bubble = bubbleForNode(range.startContainer);
+    if (!bubble) bubble = bubbleForNode(range.endContainer);
+    if (!bubble || !isNodeInside(bubble, range.endContainer)) return;
+    var itemId = bubble.getAttribute("data-agent-item");
+    var item = findFeedItem(itemId);
+    var text = item && item.reply !== null && item.reply !== undefined ? String(item.reply) : collectText(bubble);
+    var start = offsetAtPoint(bubble, range.startContainer, range.startOffset);
+    var end = offsetAtPoint(bubble, range.endContainer, range.endOffset);
+    if (start < 0 || end < 0 || end <= start) return;
+    if (start > text.length) start = text.length;
+    if (end > text.length) end = text.length;
+    if (end <= start) return;
+    var rawSelected = text.slice(start, end);
+    var lead = rawSelected.length - rawSelected.replace(/^\s+/, "").length;
+    var trail = rawSelected.length - rawSelected.replace(/\s+$/, "").length;
+    if (lead + trail >= rawSelected.length) return;
+    start += lead;
+    end -= trail;
+    var selected = text.slice(start, end);
+    var prev = state.pendingSelection;
+    if (prev && prev.itemId === itemId && prev.start === start && prev.end === end) return; // 같은 선택이면 태그 유지
+    state.pendingSelection = {
+      itemId: itemId,
+      start: start,
+      end: end,
+      quote: selected.slice(0, ANNOTATION_QUOTE_MAX_CHARS),
+      text: text,
+      tag: null,
+      memo: "",
+    };
+    state.annotHintOverride = "";
+    state.memoError = "";
+    updateAnnotToolbar();
+    updateAnnotBars();
+  }
+
+  function clearPendingAnnotState() {
+    state.pendingSelection = null;
+    state.annotHintOverride = "";
+    state.memoError = "";
+    state.annModal = null;
+    var memoInput = $("memo-input");
+    if (memoInput) {
+      memoInput.value = "";
+      memoInput.removeAttribute("data-pending-key");
+    }
+    var modal = $("ann-modal");
+    if (modal) modal.hidden = true;
+    updateAnnotBars();
+    updateAnnotToolbar();
+  }
+
+  function cancelPendingSelection() {
+    state.pendingSelection = null;
+    state.annotHintOverride = "";
+    state.memoError = "";
+    state.annotMode = null; // 취소로도 모드 해제
+    var memoInput = $("memo-input");
+    if (memoInput) {
+      memoInput.value = "";
+      memoInput.removeAttribute("data-pending-key");
+    }
+    clearNativeSelection();
+    updateAnnotToolbar();
+    updateAnnotBars();
+  }
+
+  // 새 선택 구간에서 이미 하이라이트된 구간을 빼고 남는 조각들을 돌려준다(겹침 안전 처리).
+  function trimSelectionAgainstExisting(itemId, start, end) {
+    var pieces = [{ start: start, end: end }];
+    annotationsForItem(itemId).forEach(function (ann) {
+      if (ann.start_offset === null || ann.end_offset === null) return;
+      var s = ann.start_offset;
+      var e = ann.end_offset;
+      if (e <= start || s >= end) return;
+      var next = [];
+      pieces.forEach(function (p) {
+        if (e <= p.start || s >= p.end) {
+          next.push(p);
+          return;
+        }
+        if (p.start < s) next.push({ start: p.start, end: Math.min(s, p.end) });
+        if (e < p.end) next.push({ start: Math.max(e, p.start), end: p.end });
+      });
+      pieces = next;
     });
-    applyLocalAnnotation(itemId, next);
-    pushAnnotation(itemId);
-  }
-
-  function openMemoEditor(itemId) {
-    var current = annotationFor(itemId);
-    state.memoEditing = itemId;
-    state.memoDrafts[itemId] = current ? current.memo || "" : "";
-    renderChat();
-  }
-
-  function closeMemoEditor(itemId) {
-    if (state.memoEditing === itemId) state.memoEditing = null;
-    delete state.memoDrafts[itemId];
-    renderChat();
-  }
-
-  function saveMemo(itemId) {
-    var draft = state.memoDrafts[itemId] === undefined ? "" : state.memoDrafts[itemId];
-    var current = annotationFor(itemId);
-    var next = normalizeAnnotation(itemId, {
-      highlighted: current ? current.highlighted : false,
-      tag: current ? current.tag : null,
-      memo: draft,
-      updated_at: new Date().toISOString(),
+    return pieces.filter(function (p) {
+      return p.end > p.start;
     });
-    state.memoEditing = null;
-    delete state.memoDrafts[itemId];
-    applyLocalAnnotation(itemId, next);
-    pushAnnotation(itemId);
   }
 
-  function deleteMemo(itemId) {
-    var current = annotationFor(itemId);
-    if (!current) {
-      closeMemoEditor(itemId);
+  function createSpanAnnotationsFromPending(pending, pieces, memo) {
+    var now = new Date().toISOString();
+    var created = [];
+    pieces.forEach(function (p) {
+      var text = pending.text || "";
+      var s = p.start;
+      var e = p.end;
+      // 겹침을 빼고 남은 조각의 앞뒤 공백은 다듬는다.
+      var seg = text.slice(s, e);
+      var lead = seg.length - seg.replace(/^\s+/, "").length;
+      var trail = seg.length - seg.replace(/\s+$/, "").length;
+      s += lead;
+      e -= trail;
+      if (e <= s) return;
+      var quote = text.slice(s, e).slice(0, ANNOTATION_QUOTE_MAX_CHARS);
+      var ann = normalizeAnnotation({
+        id: newLocalAnnotationId(),
+        item_id: pending.itemId,
+        start_offset: s,
+        end_offset: e,
+        quote: quote,
+        highlighted: true,
+        tag: pending.tag || null,
+        memo: memo || "",
+        updated_at: now,
+      });
+      if (ann && !annotationIsEmpty(ann)) {
+        state.annotations[ann.id] = ann;
+        created.push(ann);
+      }
+    });
+    return created;
+  }
+
+  function finishPendingApply() {
+    state.pendingSelection = null;
+    state.annotHintOverride = "";
+    state.memoError = "";
+    var memoInput = $("memo-input");
+    if (memoInput) {
+      memoInput.value = "";
+      memoInput.removeAttribute("data-pending-key");
+    }
+    clearNativeSelection();
+    updateAnnotToolbar();
+    updateAnnotBars();
+  }
+
+  // 🖍️ 하이라이트 모드: 적용 → 선택 구간만 형광펜으로 저장(한 말풍선에 여러 구간 가능)
+  function applyHighlightSelection() {
+    var pending = state.pendingSelection;
+    if (!pending || state.annotMode !== "highlight") return;
+    var pieces = trimSelectionAgainstExisting(pending.itemId, pending.start, pending.end);
+    if (!pieces.length) {
+      state.annotHintOverride = "이미 하이라이트된 구간과 겹쳐 새로 칠할 부분이 없어요.";
+      updateAnnotToolbar();
+      updateAnnotBars();
       return;
     }
-    var next = normalizeAnnotation(itemId, {
-      highlighted: current.highlighted,
-      tag: current.tag,
-      memo: "",
-      updated_at: new Date().toISOString(),
+    var created = createSpanAnnotationsFromPending(pending, pieces, "");
+    finishPendingApply();
+    saveAnnotationsCache(state.annotations);
+    renderChat();
+    created.forEach(function (ann) {
+      pushAnnotationSave(ann.id);
     });
-    state.memoEditing = null;
-    delete state.memoDrafts[itemId];
-    applyLocalAnnotation(itemId, next);
-    pushAnnotation(itemId);
+  }
+
+  // 📝 메모 모드: 저장 → 선택 구간 형광펜 + 메모 + 태그를 함께 저장
+  function applyMemoSelection() {
+    var pending = state.pendingSelection;
+    if (!pending || state.annotMode !== "memo") return;
+    var input = $("memo-input");
+    var memo = trimText(input ? input.value : pending.memo || "");
+    if (memo.length > MEMO_MAX_CHARS) memo = memo.slice(0, MEMO_MAX_CHARS);
+    if (!memo) {
+      state.memoError = "메모를 입력해 주세요.";
+      updateAnnotBars();
+      if (input && input.focus) {
+        try {
+          input.focus();
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      return;
+    }
+    state.memoError = "";
+    var pieces = trimSelectionAgainstExisting(pending.itemId, pending.start, pending.end);
+    if (!pieces.length) {
+      state.annotHintOverride = "이미 하이라이트된 구간과 겹쳐 메모를 남길 부분이 없어요.";
+      updateAnnotToolbar();
+      updateAnnotBars();
+      return;
+    }
+    var created = createSpanAnnotationsFromPending(pending, pieces, memo);
+    finishPendingApply();
+    saveAnnotationsCache(state.annotations);
+    renderChat();
+    created.forEach(function (ann) {
+      pushAnnotationSave(ann.id);
+    });
+  }
+
+  /* ---- 저장된 형광펜 팝업(메모 보기·수정 · 태그 변경 · 삭제) ---- */
+
+  function renderAnnModalTags() {
+    var container = $("ann-modal-tags");
+    if (!container) return;
+    var tag = state.annModal ? state.annModal.tag : null;
+    renderTagChips(container, tag, function (key) {
+      if (!state.annModal) return;
+      state.annModal.tag = state.annModal.tag === key ? null : key;
+      renderAnnModalTags();
+    });
+  }
+
+  function openAnnotationModal(annId) {
+    var ann = state.annotations[annId];
+    if (!ann || annotationIsEmpty(ann)) return;
+    state.annModal = { id: annId, tag: ann.tag || null };
+    state.pendingSelection = null;
+    state.memoError = "";
+    if (state.annotMode) clearNativeSelection();
+    updateAnnotBars();
+    var modal = $("ann-modal");
+    if (!modal) return;
+    var legacy = isLegacyAnnotation(ann);
+    var title = $("ann-modal-title");
+    if (title) title.textContent = legacy ? "📝 말풍선 메모·태그" : "🖍️ 하이라이트 메모·태그";
+    var quote = $("ann-modal-quote");
+    if (quote) {
+      if (legacy) {
+        quote.textContent = "말풍선 전체에 남긴 메모예요.";
+      } else if (ann.quote) {
+        quote.textContent = '"' + ann.quote + '"';
+      } else if (ann.start_offset !== null && ann.end_offset !== null) {
+        var item = findFeedItem(ann.item_id);
+        var text = item && item.reply ? String(item.reply) : "";
+        quote.textContent = '"' + text.slice(ann.start_offset, ann.end_offset).slice(0, ANNOTATION_QUOTE_MAX_CHARS) + '"';
+      } else {
+        quote.textContent = "";
+      }
+    }
+    var memoInput = $("ann-modal-memo");
+    if (memoInput) memoInput.value = ann.memo || "";
+    var counter = $("ann-modal-count");
+    if (counter) counter.textContent = String(ann.memo || "").length + " / " + MEMO_MAX_CHARS;
+    var err = $("ann-modal-error");
+    if (err) err.textContent = "";
+    renderAnnModalTags();
+    modal.hidden = false;
+    if (memoInput && memoInput.focus) {
+      try {
+        memoInput.focus();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  function closeAnnotationModal() {
+    state.annModal = null;
+    var modal = $("ann-modal");
+    if (modal) modal.hidden = true;
+    var err = $("ann-modal-error");
+    if (err) err.textContent = "";
+  }
+
+  function saveAnnotationModal() {
+    var edit = state.annModal;
+    if (!edit) return;
+    var ann = state.annotations[edit.id];
+    if (!ann) {
+      closeAnnotationModal();
+      return;
+    }
+    var memoInput = $("ann-modal-memo");
+    var memo = trimText(memoInput ? memoInput.value : "");
+    if (memo.length > MEMO_MAX_CHARS) memo = memo.slice(0, MEMO_MAX_CHARS);
+    var next = normalizeAnnotation(
+      {
+        id: ann.id,
+        item_id: ann.item_id,
+        start_offset: ann.start_offset,
+        end_offset: ann.end_offset,
+        quote: ann.quote,
+        highlighted: ann.highlighted,
+        tag: edit.tag || null,
+        memo: memo,
+        updated_at: new Date().toISOString(),
+      },
+      ann.id
+    );
+    if (!next || annotationIsEmpty(next)) {
+      delete state.annotations[ann.id];
+      saveAnnotationsCache(state.annotations);
+      closeAnnotationModal();
+      renderChat();
+      pushAnnotationDelete(ann.id);
+      return;
+    }
+    state.annotations[next.id] = next;
+    saveAnnotationsCache(state.annotations);
+    closeAnnotationModal();
+    renderChat();
+    pushAnnotationSave(next.id);
+  }
+
+  function deleteAnnotationModal() {
+    var edit = state.annModal;
+    if (!edit) return;
+    var annId = edit.id;
+    delete state.annotations[annId];
+    saveAnnotationsCache(state.annotations);
+    closeAnnotationModal();
+    renderChat();
+    pushAnnotationDelete(annId);
   }
 
   function toggleFocusOnly() {
@@ -1501,12 +2130,72 @@
     return wrap;
   }
 
-  function renderAgentBubble(item) {
+  function appendTextNode(parent, text) {
+    if (text === undefined || text === null || text === "") return;
+    parent.append(document.createTextNode(String(text)));
+  }
+
+  // 말풍선 안 텍스트를 구간(<mark class="hl-span">) 조각으로 나춬다. 겹치면 안전하게 앞 구간 우선으로 잘라낸다.
+  function spanRangesForBubble(anns, textLength) {
+    var spans = (anns || []).filter(function (ann) {
+      return ann.start_offset !== null && ann.end_offset !== null && ann.end_offset > ann.start_offset;
+    });
+    spans.sort(function (a, b) {
+      return a.start_offset - b.start_offset || a.end_offset - b.end_offset;
+    });
+    var out = [];
+    var cursor = 0;
+    spans.forEach(function (ann) {
+      var s = Math.max(ann.start_offset, cursor);
+      var e = Math.min(ann.end_offset, textLength);
+      if (e <= s) return;
+      out.push({ start: s, end: e, id: ann.id, tag: ann.tag || null });
+      cursor = e;
+    });
+    return out;
+  }
+
+  function buildBubbleBody(bubble, text, spans) {
+    bubble.textContent = "";
+    if (!spans.length) {
+      appendTextNode(bubble, text);
+      return;
+    }
+    var cursor = 0;
+    spans.forEach(function (sp) {
+      if (sp.start > cursor) appendTextNode(bubble, text.slice(cursor, sp.start));
+      var mark = create("mark", "hl-span" + (sp.tag ? " hl-span--" + sp.tag : ""));
+      mark.setAttribute("data-annot-id", sp.id);
+      mark.setAttribute("title", "메모 보기·수정");
+      mark.append(document.createTextNode(text.slice(sp.start, sp.end)));
+      bubble.append(mark);
+      cursor = sp.end;
+    });
+    if (cursor < text.length) appendTextNode(bubble, text.slice(cursor));
+  }
+
+  function collectMarks(root) {
+    var out = [];
+    function walk(node) {
+      if (!node) return;
+      if (typeof node.getAttribute === "function" && node.getAttribute("data-annot-id")) out.push(node);
+      var kids = childNodesOf(node);
+      for (var i = 0; i < kids.length; i += 1) walk(kids[i]);
+    }
+    walk(root);
+    return out;
+  }
+
+  function renderAgentBubble(item, anns) {
+    anns = anns || annotationsForItem(item.id);
     var agent = agentFor(item.source);
-    var ann = annotationFor(item.id);
-    var highlighted = Boolean(ann && ann.highlighted);
-    var hasMemo = Boolean(ann && ann.memo);
-    var memoOpen = state.memoEditing === item.id;
+    var text = String(item.reply || "");
+    var legacy = null;
+    anns.forEach(function (ann) {
+      if (isLegacyAnnotation(ann)) legacy = ann;
+    });
+    var legacyHighlighted = Boolean(legacy && legacy.highlighted);
+    var spans = spanRangesForBubble(anns, text.length);
     var wrap = create("div", "msg msg--agent");
     var row = create("div", "msg-row");
     row.append(create("div", "avatar avatar--" + agent.key, agent.avatar));
@@ -1517,100 +2206,58 @@
     if (item.meeting_id) meta.append(create("span", "turn-badge", turnBadge(item)));
     meta.append(create("time", "msg-time", formatTime(item.replied_at || item.created_at)));
     body.append(meta);
-    body.append(create("div", "bubble bubble--" + agent.key + (highlighted ? " is-highlighted" : ""), item.reply || ""));
 
-    // 컴팩트 액션 줄: 🖍️ 하이라이트 토글 · 📝 메모 토글
-    var actions = create("div", "annot-actions");
-    var hlButton = create("button", "annot-btn" + (highlighted ? " is-on" : ""), "🖍️ 하이라이트");
-    hlButton.type = "button";
-    hlButton.setAttribute("aria-pressed", highlighted ? "true" : "false");
-    hlButton.setAttribute("data-annot-highlight", item.id);
-    hlButton.addEventListener("click", function () {
-      toggleHighlight(item.id);
-    });
-    actions.append(hlButton);
-
-    var memoButton = create("button", "annot-btn" + (hasMemo || memoOpen ? " is-on" : ""), "📝 메모");
-    memoButton.type = "button";
-    memoButton.setAttribute("aria-pressed", hasMemo || memoOpen ? "true" : "false");
-    memoButton.setAttribute("data-annot-memo", item.id);
-    memoButton.addEventListener("click", function () {
-      if (memoOpen) closeMemoEditor(item.id);
-      else openMemoEditor(item.id);
-    });
-    actions.append(memoButton);
-    body.append(actions);
-
-    if (highlighted) {
-      var tags = create("div", "annot-tags");
-      ANNOTATION_TAGS.forEach(function (entry) {
-        var chip = create("button", "tag-chip tag-chip--" + entry.key, entry.label);
-        chip.type = "button";
-        var pressed = Boolean(ann && ann.tag === entry.key);
-        chip.setAttribute("aria-pressed", pressed ? "true" : "false");
-        chip.setAttribute("data-annot-tag", entry.key);
-        chip.addEventListener("click", function () {
-          setAnnotationTag(item.id, entry.key);
-        });
-        tags.append(chip);
+    var bubble = create("div", "bubble bubble--" + agent.key + (legacyHighlighted ? " is-highlighted" : ""));
+    bubble.setAttribute("data-agent-item", item.id);
+    buildBubbleBody(bubble, text, spans);
+    // 저장된 형광펜(<mark>) 클릭/탭 → 메모 보기·수정·태그 변경·삭제 팝업
+    collectMarks(bubble).forEach(function (mark) {
+      mark.addEventListener("click", function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        if (hasActiveTextSelection()) return; // 드래그 선택 중 클릭은 팝업을 열지 않는다
+        var annId = mark.getAttribute("data-annot-id");
+        if (annId) openAnnotationModal(annId);
       });
-      body.append(tags);
-    }
-
-    if (memoOpen) {
-      var editor = create("div", "memo-editor");
-      var textarea = create("textarea", "text-input memo-input");
-      textarea.value = state.memoDrafts[item.id] !== undefined ? state.memoDrafts[item.id] : (ann && ann.memo) || "";
-      textarea.setAttribute("maxlength", String(MEMO_MAX_CHARS));
-      textarea.setAttribute("data-memo-input", item.id);
-      textarea.setAttribute("placeholder", "이 말풍선에 남길 메모 (최대 500자)");
-      textarea.setAttribute("aria-label", agent.name + " 답변 메모");
-      textarea.addEventListener("input", function () {
-        state.memoDrafts[item.id] = textarea.value;
-        if (state.memoCounter) {
-          state.memoCounter.textContent = String(textarea.value || "").length + " / " + MEMO_MAX_CHARS;
+    });
+    if (legacy) {
+      bubble.addEventListener("click", function (event) {
+        if (hasActiveTextSelection()) return;
+        var t = event && event.target;
+        while (t && t !== bubble) {
+          if (typeof t.getAttribute === "function" && t.getAttribute("data-annot-id")) return;
+          t = t.parentNode || null;
         }
+        openAnnotationModal(legacy.id);
       });
-      state.memoTextarea = textarea;
-      editor.append(textarea);
-      var editorActions = create("div", "memo-editor-actions");
-      var save = create("button", "memo-save", "저장");
-      save.type = "button";
-      save.setAttribute("data-memo-save", item.id);
-      save.addEventListener("click", function () {
-        saveMemo(item.id);
-      });
-      editorActions.append(save);
-      var cancel = create("button", "memo-cancel", "취소");
-      cancel.type = "button";
-      cancel.setAttribute("data-memo-cancel", item.id);
-      cancel.addEventListener("click", function () {
-        closeMemoEditor(item.id);
-      });
-      editorActions.append(cancel);
-      if (hasMemo) {
-        var removeMemo = create("button", "memo-delete", "삭제");
-        removeMemo.type = "button";
-        removeMemo.setAttribute("data-memo-delete", item.id);
-        removeMemo.addEventListener("click", function () {
-          deleteMemo(item.id);
-        });
-        editorActions.append(removeMemo);
-      }
-      var counter = create("span", "memo-count", "");
-      counter.setAttribute("data-memo-count", item.id);
-      counter.textContent = String(textarea.value || "").length + " / " + MEMO_MAX_CHARS;
-      state.memoCounter = counter;
-      editorActions.append(counter);
-      editor.append(editorActions);
-      body.append(editor);
-    } else if (hasMemo) {
-      var memoCard = create("div", "memo-card");
-      memoCard.setAttribute("data-memo-card", item.id);
-      memoCard.append(create("span", "memo-card-label", "📝 내 메모"));
-      memoCard.append(create("span", "memo-card-text", ann.memo));
-      body.append(memoCard);
     }
+    body.append(bubble);
+
+    // 저장된 메모·태그 카드 (말풍선 아래) — 누르면 같은 편집 팝업
+    anns.forEach(function (ann) {
+      if (annotationIsEmpty(ann)) return;
+      var legacyAnn = isLegacyAnnotation(ann);
+      if (!legacyAnn && !ann.memo && !ann.tag) return; // 형광펜만 있는 구간은 카드 없이 표시
+      if (legacyAnn && !ann.memo && !ann.tag && !ann.highlighted) return;
+      var card = create("button", "memo-card");
+      card.type = "button";
+      card.setAttribute("data-memo-card", ann.id);
+      card.setAttribute("data-annot-card", ann.id);
+      card.append(create("span", "memo-card-label", legacyAnn ? "📝 내 메모" : "📝 구간 메모"));
+      if (!legacyAnn && ann.quote) {
+        card.append(create("span", "memo-card-quote", '"' + ann.quote + '"'));
+      }
+      var tagLabel = annotationTagLabel(ann.tag);
+      if (tagLabel) card.append(create("span", "memo-card-tag", tagLabel));
+      if (ann.memo) {
+        card.append(create("span", "memo-card-text", ann.memo));
+      } else if (legacyAnn) {
+        card.append(create("span", "memo-card-text memo-card-empty", "메모 없음 · 눌러서 편집"));
+      }
+      card.addEventListener("click", function () {
+        openAnnotationModal(ann.id);
+      });
+      body.append(card);
+    });
 
     row.append(body);
     wrap.append(row);
@@ -1706,10 +2353,11 @@
     return items;
   }
 
-  function annotatedBubbleCount(items) {
+  function annotatedBubbleCount(items, byItem) {
+    var index = byItem || groupAnnotationsByItem();
     var count = 0;
     (items || []).forEach(function (item) {
-      if (item.status === "done" && item.reply && hasAnnotation(item.id)) count += 1;
+      if (item.status === "done" && item.reply && index[item.id] && index[item.id].length) count += 1;
     });
     return count;
   }
@@ -1729,18 +2377,17 @@
     var wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
     var firstRender = !container.dataset.rendered;
 
+    var byItem = groupAnnotationsByItem();
     var roomItems = visibleRoomItems();
-    var annotatedCount = annotatedBubbleCount(roomItems);
+    var annotatedCount = annotatedBubbleCount(roomItems, byItem);
     var items = roomItems;
     if (state.focusOnly) {
       items = roomItems.filter(function (item) {
-        return item.status === "done" && Boolean(item.reply) && hasAnnotation(item.id);
+        return item.status === "done" && Boolean(item.reply) && byItem[item.id] && byItem[item.id].length;
       });
     }
 
     container.textContent = "";
-    state.memoTextarea = null;
-    state.memoCounter = null;
     container.hidden = items.length === 0;
     var empty = $("chat-empty");
     if (empty) {
@@ -1751,8 +2398,9 @@
 
     for (var j = 0; j < items.length; j += 1) {
       var item = items[j];
+      var itemAnns = byItem[item.id] || [];
       if (state.focusOnly) {
-        container.append(renderAgentBubble(item)); // 모아 보기: 하이라이트·메모가 달린 AI 말풍선만
+        container.append(renderAgentBubble(item, itemAnns)); // 모아 보기: 하이라이트·메모가 달린 AI 말풍선만
         continue;
       }
       if (item.meeting_id) {
@@ -1762,11 +2410,11 @@
         } else {
           container.append(renderRelayBadge(item)); // 2턴 이후 중계문은 가운데 한 줄 배지로 접어 표시(펼치기 없음)
         }
-        if (item.status === "done" && item.reply) container.append(renderAgentBubble(item));
+        if (item.status === "done" && item.reply) container.append(renderAgentBubble(item, itemAnns));
         else container.append(pendingLineFor(item, firstTurn ? "pending-line--right" : "pending-line--center"));
       } else {
         container.append(renderMyBubble(item, stripMeetingHeader(item.message || "")));
-        if (item.status === "done" && item.reply) container.append(renderAgentBubble(item));
+        if (item.status === "done" && item.reply) container.append(renderAgentBubble(item, itemAnns));
         else container.append(pendingLineFor(item, "pending-line--right"));
       }
     }
@@ -1777,13 +2425,6 @@
     container.dataset.rendered = "1";
     if (items.length && (wasNearBottom || firstRender)) {
       container.scrollTop = container.scrollHeight;
-    }
-    if (state.memoEditing && state.memoTextarea && state.memoTextarea.focus) {
-      try {
-        state.memoTextarea.focus();
-      } catch (err) {
-        /* ignore */
-      }
     }
   }
 
@@ -1803,9 +2444,42 @@
     return { id: "general", name: "기본 방" };
   }
 
+  // 말풍선 하나에 달린 annotation들을 마크다운 인용문·태그·메모 블록으로 정리한다.
+  function annotationMarkdownBlocks(anns) {
+    var lines = [];
+    (anns || []).forEach(function (ann) {
+      if (!ann || annotationIsEmpty(ann)) return;
+      var block = [];
+      var tagText = annotationTagLabel(ann.tag);
+      if (isLegacyAnnotation(ann)) {
+        if (ann.highlighted) block.push("🖍️ **하이라이트**" + (tagText ? " · " + tagText : ""));
+        else if (tagText) block.push("🏷️ " + tagText);
+        if (ann.memo) {
+          if (block.length) block.push("");
+          block.push("> 📝 **메모:** " + String(ann.memo).replace(/\n/g, "\n> "));
+        }
+      } else {
+        var head = [];
+        if (ann.highlighted) head.push("🖍️ **하이라이트**");
+        if (tagText) head.push(tagText);
+        if (head.length) block.push("> " + head.join(" · "));
+        if (ann.quote) block.push('> "' + String(ann.quote).replace(/\r?\n/g, " ") + '"');
+        if (ann.memo) {
+          if (block.length) block.push(">");
+          block.push("> 📝 **메모:** " + String(ann.memo).replace(/\n/g, "\n> "));
+        }
+      }
+      if (block.length) {
+        lines = lines.concat(block, [""]);
+      }
+    });
+    return lines;
+  }
+
   function buildMarkdown() {
     var room = currentRoom();
     var roomItems = visibleRoomItems();
+    var byItem = groupAnnotationsByItem();
     var lines = [];
     lines.push("# 🏢 AI 비서실 · " + room.name + (state.focusOnly ? " (모아 보기)" : ""));
     lines.push("");
@@ -1814,9 +2488,9 @@
     var count = 0;
     for (var i = 0; i < roomItems.length; i += 1) {
       var item = roomItems[i];
-      var ann = annotationFor(item.id);
+      var anns = byItem[item.id] || [];
       var hasReply = item.status === "done" && Boolean(item.reply);
-      if (state.focusOnly && !(hasReply && ann)) continue;
+      if (state.focusOnly && !(hasReply && anns.length)) continue;
       var agent = agentFor(item.source);
       var isFirstTurn = !item.meeting_id || Number(item.turn_index || 1) === 1;
       var question = "";
@@ -1837,20 +2511,10 @@
         heading += " · " + formatDateTime(item.replied_at || item.created_at);
         lines.push(heading);
         lines.push("");
-        if (ann && ann.highlighted) {
-          var tagText = annotationTagLabel(ann.tag);
-          lines.push("🖍️ **하이라이트**" + (tagText ? " · " + tagText : ""));
-          lines.push("");
-        } else if (ann && ann.tag) {
-          lines.push("🏷️ " + annotationTagLabel(ann.tag));
-          lines.push("");
-        }
         lines.push(item.reply || "");
         lines.push("");
-        if (ann && ann.memo) {
-          lines.push("> 📝 **메모:** " + String(ann.memo).replace(/\n/g, "\n> "));
-          lines.push("");
-        }
+        var annBlocks = annotationMarkdownBlocks(anns);
+        if (annBlocks.length) lines = lines.concat(annBlocks);
       } else {
         lines.push("### " + agent.avatar + " " + agent.name + " · ⏳ 대기 중");
         lines.push("");
@@ -2153,6 +2817,83 @@
     $("clear-toggle").addEventListener("click", toggleClear);
 
     $("focus-toggle").addEventListener("click", toggleFocusOnly);
+
+    // 상단 1세트 도구 모음(🖍️ 하이라이트 · 📝 메모) + 블록 선택 확정 바 + 저장된 형광펜 팝업
+    var modeHl = $("mode-highlight");
+    if (modeHl) modeHl.addEventListener("click", function () {
+      setAnnotMode("highlight");
+    });
+    var modeMemo = $("mode-memo");
+    if (modeMemo) modeMemo.addEventListener("click", function () {
+      setAnnotMode("memo");
+    });
+    var hlApply = $("hl-apply");
+    if (hlApply) hlApply.addEventListener("click", applyHighlightSelection);
+    var hlCancel = $("hl-cancel");
+    if (hlCancel) hlCancel.addEventListener("click", cancelPendingSelection);
+    var memoInput = $("memo-input");
+    if (memoInput) {
+      memoInput.addEventListener("input", function () {
+        var len = String(memoInput.value || "").length;
+        var count = $("memo-count");
+        if (count) count.textContent = len + " / " + MEMO_MAX_CHARS;
+        if (state.memoError) {
+          state.memoError = "";
+          var err = $("memo-bar-error");
+          if (err) err.textContent = "";
+        }
+        if (state.pendingSelection) state.pendingSelection.memo = memoInput.value || "";
+      });
+    }
+    var memoSave = $("memo-save");
+    if (memoSave) memoSave.addEventListener("click", applyMemoSelection);
+    var memoCancel = $("memo-cancel");
+    if (memoCancel) memoCancel.addEventListener("click", cancelPendingSelection);
+    var annMemoInput = $("ann-modal-memo");
+    if (annMemoInput) {
+      annMemoInput.addEventListener("input", function () {
+        var len = String(annMemoInput.value || "").length;
+        var count = $("ann-modal-count");
+        if (count) count.textContent = len + " / " + MEMO_MAX_CHARS;
+      });
+    }
+    var annSave = $("ann-modal-save");
+    if (annSave) annSave.addEventListener("click", saveAnnotationModal);
+    var annCancel = $("ann-modal-cancel");
+    if (annCancel) annCancel.addEventListener("click", closeAnnotationModal);
+    var annDelete = $("ann-modal-delete");
+    if (annDelete) annDelete.addEventListener("click", deleteAnnotationModal);
+    var annModal = $("ann-modal");
+    if (annModal) {
+      annModal.addEventListener("click", function (event) {
+        if (event && event.target === annModal) closeAnnotationModal();
+      });
+    }
+    document.addEventListener("selectionchange", function () {
+      if (!state.session) return;
+      captureSelectionFromWindow();
+    });
+    document.addEventListener("mouseup", function () {
+      if (!state.session) return;
+      captureSelectionFromWindow();
+    });
+    document.addEventListener("touchend", function () {
+      if (!state.session) return;
+      captureSelectionFromWindow();
+    });
+    document.addEventListener("keydown", function (event) {
+      if (!event || event.key !== "Escape") return;
+      if (state.annModal) {
+        closeAnnotationModal();
+        return;
+      }
+      if (state.pendingSelection) {
+        cancelPendingSelection();
+        return;
+      }
+      if (state.annotMode) setAnnotMode(null);
+    });
+
     $("md-copy").addEventListener("click", copyMarkdown);
     $("md-close").addEventListener("click", closeMdModal);
     var mdModal = $("md-modal");
@@ -2215,6 +2956,8 @@
     renderRoomBar();
     renderOfficeList();
     renderChat();
+    updateAnnotToolbar();
+    updateAnnotBars();
 
     initGoogle();
 
